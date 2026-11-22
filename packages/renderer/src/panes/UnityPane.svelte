@@ -29,7 +29,7 @@
   $effect(() => {
     // 依存を明示するために読む（選択が変わったら取り直す）
     void selected?.path;
-    void selected?.staged;
+    void selected?.side;
     void app.ensureUnity();
   });
 

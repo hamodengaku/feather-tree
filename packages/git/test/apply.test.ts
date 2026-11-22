@@ -33,23 +33,23 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
 
   it('hunk 1 つだけをステージし、残りは未ステージのまま残す', async () => {
     await threeHunks();
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
     expect(diff?.hunks).toHaveLength(3);
 
     const changed = await applyHunks(fx.ctx, diff!, [{ index: 1, lines: null }], 'stage');
     expect(changed).toBe(2); // -line15 / +CHANGED-B
 
-    const staged = await getFileDiff(fx.ctx, 'a.txt', true);
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged');
     expect(staged?.hunks).toHaveLength(1);
     expect(staged?.hunks[0]?.lines.some((l) => l.text === 'CHANGED-B')).toBe(true);
 
-    const rest = await getFileDiff(fx.ctx, 'a.txt', false);
+    const rest = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
     expect(rest?.hunks).toHaveLength(2);
   });
 
   it('複数の hunk を 1 回の apply でまとめてステージできる', async () => {
     await threeHunks();
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
 
     await applyHunks(
       fx.ctx,
@@ -61,7 +61,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
       'stage',
     );
 
-    const staged = await getFileDiff(fx.ctx, 'a.txt', true);
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged');
     const stagedText = (staged?.hunks ?? []).flatMap((h) => h.lines.map((l) => l.text));
     expect(stagedText).toContain('CHANGED-A');
     expect(stagedText).toContain('CHANGED-C');
@@ -71,7 +71,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
   it('作業ツリーには一切触れない（--cached の証明）', async () => {
     await threeHunks();
     const before = await readFile(join(fx.dir, 'a.txt'), 'utf8');
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
 
     await applyHunks(fx.ctx, diff!, [{ index: 0, lines: null }], 'stage');
 
@@ -85,7 +85,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     // 隣接する 3 行をまとめて書き換える → 1 hunk に 3 対の変更が入る
     await fx.write('a.txt', ['A', 'B', 'C'].join(LF) + LF);
 
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
     expect(diff?.hunks).toHaveLength(1);
     const lines = diff?.hunks[0]?.lines ?? [];
     const bIndex = lines.findIndex((l) => l.kind === 'added' && l.text === 'B');
@@ -95,7 +95,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     const removedB = lines.findIndex((l) => l.kind === 'removed' && l.text === 'b');
     await applyHunks(fx.ctx, diff!, [{ index: 0, lines: [removedB, bIndex] }], 'stage');
 
-    const staged = await getFileDiff(fx.ctx, 'a.txt', true);
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged');
     const stagedTexts = (staged?.hunks ?? []).flatMap((h) =>
       h.lines.filter((l) => l.kind !== 'context').map((l) => l.text),
     );
@@ -110,12 +110,12 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     await threeHunks();
     await fx.run('add', 'a.txt');
 
-    const staged = await getFileDiff(fx.ctx, 'a.txt', true);
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged');
     expect(staged?.hunks).toHaveLength(3);
 
     await applyHunks(fx.ctx, staged!, [{ index: 1, lines: null }], 'unstage');
 
-    const stillStaged = await getFileDiff(fx.ctx, 'a.txt', true);
+    const stillStaged = await getFileDiff(fx.ctx, 'a.txt', 'staged');
     expect(stillStaged?.hunks).toHaveLength(2);
     const texts = (stillStaged?.hunks ?? []).flatMap((h) => h.lines.map((l) => l.text));
     expect(texts).not.toContain('CHANGED-B');
@@ -131,7 +131,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     await fx.write('a.txt', ['A', 'B', 'C'].join(LF) + LF);
     await fx.run('add', 'a.txt');
 
-    const staged = await getFileDiff(fx.ctx, 'a.txt', true);
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged');
     const lines = staged?.hunks[0]?.lines ?? [];
     const removedB = lines.findIndex((l) => l.kind === 'removed' && l.text === 'b');
     const addedB = lines.findIndex((l) => l.kind === 'added' && l.text === 'B');
@@ -149,10 +149,10 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     await commitAll(fx, 'init');
     await fx.write(name, ['あ', 'イ', 'う'].join(LF) + LF);
 
-    const diff = await getFileDiff(fx.ctx, name, false);
+    const diff = await getFileDiff(fx.ctx, name, 'unstaged');
     await applyHunks(fx.ctx, diff!, [{ index: 0, lines: null }], 'stage');
 
-    const staged = await getFileDiff(fx.ctx, name, true);
+    const staged = await getFileDiff(fx.ctx, name, 'staged');
     expect(staged?.hunks[0]?.lines.some((l) => l.text === 'イ')).toBe(true);
   });
 
@@ -162,13 +162,13 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     await commitAll(fx, 'init');
     await fx.write('crlf.txt', ['one', 'TWO', 'three'].join(CRLF) + CRLF);
 
-    const diff = await getFileDiff(fx.ctx, 'crlf.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'crlf.txt', 'unstaged');
     await applyHunks(fx.ctx, diff!, [{ index: 0, lines: null }], 'stage');
 
     const blob = await fx.run('show', ':crlf.txt');
     expect(blob).toContain('TWO' + CRLF);
     // 未ステージ側に差分が残っていない = index と作業ツリーが一致した
-    const rest = await getFileDiff(fx.ctx, 'crlf.txt', false);
+    const rest = await getFileDiff(fx.ctx, 'crlf.txt', 'unstaged');
     expect(rest?.hunks ?? []).toHaveLength(0);
   });
 
@@ -177,7 +177,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     await commitAll(fx, 'init');
     await fx.write('nonl.txt', ['one', 'TWO'].join(LF));
 
-    const diff = await getFileDiff(fx.ctx, 'nonl.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'nonl.txt', 'unstaged');
     expect(diff?.hunks[0]?.lines.some((l) => l.kind === 'no-newline')).toBe(true);
 
     await applyHunks(fx.ctx, diff!, [{ index: 0, lines: null }], 'stage');
@@ -191,7 +191,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
     await commitAll(fx, 'init');
     await fx.write('a.txt', ['a', 'B', 'c'].join(LF) + LF);
 
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false, { contextLines: 0 });
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged', { contextLines: 0 });
     expect(diff?.hunks[0]?.lines.every((l) => l.kind !== 'context')).toBe(true);
 
     await applyHunks(fx.ctx, diff!, [{ index: 0, lines: null }], 'stage', { contextLines: 0 });
@@ -202,7 +202,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
 
   it('適用できないパッチでは index が一切変わらない（apply の原子性）', async () => {
     await threeHunks();
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
 
     // diff を取ったあとで index を別の内容に差し替える（--cached は index に当たる）
     await fx.write('a.txt', ['まったく', '別の', '内容'].join(LF) + LF);
@@ -218,7 +218,7 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
 
   it('一時パッチファイルを残さない', async () => {
     await threeHunks();
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
 
     await applyHunks(fx.ctx, diff!, [{ index: 0, lines: null }], 'stage');
 

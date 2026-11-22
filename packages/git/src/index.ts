@@ -81,14 +81,14 @@ export {
 } from './commands/blob.js';
 export type { BlobBytes, BlobBytesOptions, BlobRevision, BlobText, FilteredRevision } from './commands/blob.js';
 export { getFileDiff, getUntrackedFileDiff } from './commands/diff.js';
-export type { DiffOptions } from './commands/diff.js';
+export type { DiffOptions, DiffSide } from './commands/diff.js';
 export {
   applyStash,
   dropStash,
   getStashFileDiff,
   getStashFiles,
   listStashes,
-  pushStagedStash,
+  pushStash,
 } from './commands/stash.js';
 export type { StashDiffOptions } from './commands/stash.js';
 export { readConflictFile, readConflictText, writeConflictText } from './commands/conflict.js';

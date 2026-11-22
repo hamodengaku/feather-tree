@@ -28,6 +28,7 @@ import type {
   StashEntryDto,
   StashRefDto,
   StatusGroupDto,
+  DiffSideDto,
   StatusSummaryDto,
   UnityNodeDetailDto,
   UnityNodeDto,
@@ -102,9 +103,18 @@ const KEEP_SELECTION = (): void => {
   /* 何もしない */
 };
 
+/**
+ * 選んだファイルと、**どの一覧から選んだか**。差分の取り方もこれで決まる。
+ *
+ * - `staged`: ステージ済みの一覧（HEAD → index。#19）
+ * - `unstaged`: 変更の一覧（index → 作業ツリー。#18）
+ * - `combined`: Stash 保存モードの一覧（HEAD → 作業ツリー。#52）
+ *
+ * 同じパスでも side が違えば中身が別物なので、別のファイルとして扱う。
+ */
 export interface SelectedFile {
   readonly path: string;
-  readonly staged: boolean;
+  readonly side: DiffSideDto;
 }
 
 /**
@@ -157,9 +167,20 @@ export interface Section {
   total: number;
 }
 
-/** 差分ペインに出すファイルの同一性。ステージ済み側と未ステージ側は中身が別物なので区別する。 */
+/** 差分ペインに出すファイルの同一性。side が違えば中身が別物なので区別する。 */
 function diffKeyOf(file: SelectedFile): string {
-  return file.path + ':' + String(file.staged);
+  return file.path + ':' + file.side;
+}
+
+/**
+ * その side の行が並ぶ一覧のグループ。
+ *
+ * Stash 保存モードの一覧（'all'）は 1 パス 1 行で、ステージ済みかつ未ステージの変更もある
+ * ファイルが 2 つの一覧に跨がらない（跨がると「別々のものが退避される」と誤認させる）。
+ */
+function groupOf(side: DiffSideDto): 'staged' | 'changes' | 'all' {
+  if (side === 'staged') return 'staged';
+  return side === 'unstaged' ? 'changes' : 'all';
 }
 
 function emptySection(): Section {
@@ -220,6 +241,8 @@ export class AppState {
   summary = $state<StatusSummaryDto | null>(null);
   staged = $state<Section>(emptySection());
   changes = $state<Section>(emptySection());
+  /** 変更のあるパスすべてを 1 回ずつ（Stash 保存モードの一覧。groupOf の注記）。 */
+  all = $state<Section>(emptySection());
 
   /**
    * ブランチ一覧（ローカル・リモートの両方）。
@@ -480,6 +503,7 @@ export class AppState {
       summary: StatusSummaryDto | null;
       staged: Section;
       changes: Section;
+      all: Section;
       selected: SelectedFile | null;
       branches: readonly BranchDto[];
       remotes: readonly string[];
@@ -547,22 +571,16 @@ export class AppState {
   }
 
   /**
-   * `git stash push --staged`（#27）が使える git か（決定 31）。
+   * stash に保存できるか。作業ツリーに変更（追跡済み・未追跡を問わない）がある＋メッセージがある。
    *
-   * 環境がまだ読めていない間（起動直後）は**真**に倒す。偽に倒すと、
-   * 読み込みが終わるまでボタンが「この git では使えません」と嘘をつく。
-   * どのみち main 側が同じ判定で拒否するので、ここでの誤りは押せるボタンが
-   * 一瞬残るだけで済む。
+   * **0 件で押させないのはここが唯一の防壁。** 退避するものが無いと git は
+   * `No local changes to save` を出して exit 0 のまま stash を作らない（#27 の実測表 2 行目）ので、
+   * 押させると「保存できた」ように見えて何も起きない。
    */
-  get canUseStagedStash(): boolean {
-    return this.environment?.supportsStagedStash ?? true;
-  }
-
-  /** stash に保存できるか。条件はコミットと同じ「ステージ済みがある」＋メッセージがある。 */
   get canSaveStash(): boolean {
-    if (this.busy || this.activeId === null || !this.canUseStagedStash) return false;
+    if (this.busy || this.activeId === null) return false;
     if (this.stashMessage.trim().length === 0) return false;
-    return (this.summary?.counts.staged ?? 0) > 0;
+    return (this.summary?.counts.total ?? 0) > 0;
   }
 
   /** 選択中の stash。一覧から引き直すので、pop / drop で消えたら null になる。 */
@@ -902,7 +920,9 @@ export class AppState {
     this.summary = cached.summary;
     this.staged = cached.staged;
     this.changes = cached.changes;
-    this.selected = cached.selected;
+    this.all = cached.all;
+    // モードは全タブ共通なので、別のモードで選んだまま残っている選択を今のモードの一覧へ合わせる
+    this.selected = cached.selected === null ? null : this.#alignSide(cached.selected);
     this.branches = cached.branches;
     this.remotes = cached.remotes;
     this.commits = cached.commits;
@@ -1016,10 +1036,15 @@ export class AppState {
     const id = this.activeId;
     if (id === null) return;
 
-    const [summary, staged, changes] = await Promise.all([
+    /*
+     * 3 つの一覧をいつも揃えて取る。どれも main のスナップショットを切り出すだけで git は動かず、
+     * モードを切り替えた瞬間に取り直しを待たせずに済む（'all' は Stash 保存モードでだけ見える）。
+     */
+    const [summary, staged, changes, all] = await Promise.all([
       this.#ft.statusGetSummary(id),
       this.#ft.statusGetPage(id, { offset: 0, limit: PAGE_LIMIT, filter: { group: 'staged' } }),
       this.#ft.statusGetPage(id, { offset: 0, limit: PAGE_LIMIT, filter: { group: 'changes' } }),
+      this.#ft.statusGetPage(id, { offset: 0, limit: PAGE_LIMIT, filter: { group: 'all' } }),
     ]);
 
     // 待っている間に別のタブへ移られていたら、そちらの表示を上書きしない
@@ -1028,6 +1053,7 @@ export class AppState {
     if (summary.ok) this.summary = summary.value;
     if (staged.ok) this.staged = { entries: [...staged.value.entries], total: staged.value.filteredTotal };
     if (changes.ok) this.changes = { entries: [...changes.value.entries], total: changes.value.filteredTotal };
+    if (all.ok) this.all = { entries: [...all.value.entries], total: all.value.filteredTotal };
 
     if (this.selected !== null && !this.#stillPresent(this.selected)) {
       this.selected = null;
@@ -1060,7 +1086,8 @@ export class AppState {
   async loadMore(group: StatusGroupDto, offset: number): Promise<void> {
     const id = this.activeId;
     if (id === null) return;
-    const before = group === 'staged' ? this.staged : this.changes;
+    if (group !== 'staged' && group !== 'changes' && group !== 'all') return;
+    const before = this.#section(group);
     if (offset >= before.total || before.entries[offset] !== undefined) return;
 
     const key = `${id}:${group}`;
@@ -1072,14 +1099,20 @@ export class AppState {
     if (!page.ok || this.activeId !== id) return;
 
     // 待っている間に一覧が取り直されていることがあるので、応答時点の中身に重ねる
-    const section = group === 'staged' ? this.staged : this.changes;
-    const merged = [...section.entries];
+    const merged = [...this.#section(group).entries];
     page.value.entries.forEach((entry, i) => {
       merged[page.value.offset + i] = entry;
     });
     const next: Section = { entries: merged, total: page.value.filteredTotal };
     if (group === 'staged') this.staged = next;
-    else this.changes = next;
+    else if (group === 'changes') this.changes = next;
+    else this.all = next;
+  }
+
+  /** グループに対応する一覧。 */
+  #section(group: 'staged' | 'changes' | 'all'): Section {
+    if (group === 'staged') return this.staged;
+    return group === 'changes' ? this.changes : this.all;
   }
 
   /**
@@ -1122,7 +1155,7 @@ export class AppState {
    */
   #showingDiffOf(file: SelectedFile): boolean {
     const current = this.selected;
-    if (current === null || current.path !== file.path || current.staged !== file.staged) {
+    if (current === null || current.path !== file.path || current.side !== file.side) {
       return false;
     }
     // 読み込み中なら、その要求は選択中のファイル（＝この file）のもの
@@ -1221,7 +1254,7 @@ export class AppState {
         return;
       }
 
-      const result = await this.#ft.diffGet(id, file.path, file.staged);
+      const result = await this.#ft.diffGet(id, file.path, file.side);
       if (seq !== this.#diffSeq) return;
       this.#diffShownKey = key;
       if (result.ok) {
@@ -1256,13 +1289,13 @@ export class AppState {
   /**
    * そのファイルが未マージか。一覧のエントリから見る。
    *
-   * 未マージは「変更」側にしか現れない（statusView の `changes` グループ）ので、
-   * ステージ済み側の選択は見るまでもない。まだページを取っていない位置の行は
-   * `undefined` なので、その場合は通常の diff として扱う（取り直せば直る）。
+   * 未マージは「変更」側と Stash 保存モードの一覧にしか現れない（statusView の
+   * `changes` / `all` グループ）ので、ステージ済み側の選択は見るまでもない。まだページを
+   * 取っていない位置の行は `undefined` なので、その場合は通常の diff として扱う（取り直せば直る）。
    */
   #isUnmerged(file: SelectedFile): boolean {
-    if (file.staged) return false;
-    return this.changes.entries.some((e) => e?.path === file.path && e.kind === 'unmerged');
+    if (file.side === 'staged') return false;
+    return this.#section(groupOf(file.side)).entries.some((e) => e?.path === file.path && e.kind === 'unmerged');
   }
 
   /** 飛んでいる diff 要求を無効にしてから差分を消す。 */
@@ -1337,6 +1370,36 @@ export class AppState {
   async setViewMode(mode: SettingsDto['viewMode']): Promise<void> {
     this.#leavingExcel(mode);
     await this.#writeSettings({ viewMode: mode });
+    await this.#realignSelection();
+  }
+
+  /**
+   * 選択を今のモードの一覧へ合わせる（純粋な変換。読み込みはしない）。
+   *
+   * Stash 保存モードの一覧は 1 パス 1 行（`combined`）、他のモードはステージ済み／変更の 2 つ。
+   * 同じファイルを選んだまま行き来できるよう、パスはそのままに side だけを付け替える。
+   * 2 つの一覧へ戻るときは、未ステージの変更がある（または未追跡・未マージの）ファイルなら
+   * 変更の側、ステージ済みだけならステージ済みの側へ置く（`all` の行の状態で決める）。
+   */
+  #alignSide(file: SelectedFile): SelectedFile {
+    if (this.viewMode === 'stash') {
+      return file.side === 'combined' ? file : { path: file.path, side: 'combined' };
+    }
+    if (file.side !== 'combined') return file;
+    const entry = this.all.entries.find((e) => e?.path === file.path);
+    const stagedOnly =
+      entry !== undefined && (entry.kind === 'ordinary' || entry.kind === 'renamed') && entry.worktree === '.';
+    return { path: file.path, side: stagedOnly ? 'staged' : 'unstaged' };
+  }
+
+  /** モードを切り替えた直後に、選択の side を合わせて中身を読み直す（同じなら何もしない）。 */
+  async #realignSelection(): Promise<void> {
+    const current = this.selected;
+    if (current === null) return;
+    const aligned = this.#alignSide(current);
+    if (aligned.side === current.side) return;
+    this.selected = aligned;
+    if (this.viewMode === 'diff' || this.viewMode === 'stash') await this.loadDiff(aligned);
   }
 
   // ---------------------------------------------------------------- Excel 差分モード（決定 33）
@@ -1447,6 +1510,8 @@ export class AppState {
     // 1 回の書き込みで両方を書く。2 回に分けると設定ファイルを 2 度書き、
     // sessionChanged も 2 度飛ぶ
     await this.#writeSettings({ viewMode: 'unity', branchPaneCollapsed: true });
+    // Unity のビューは UnityPane が ensureUnity で取るので、ここでは side を合わせるだけ
+    if (this.selected !== null) this.selected = this.#alignSide(this.selected);
   }
 
   /** Unity ペインの左右の分割幅の永続化。 */
@@ -1464,13 +1529,13 @@ export class AppState {
    */
   #showingUnityOf(file: SelectedFile): boolean {
     const current = this.selected;
-    if (current === null || current.path !== file.path || current.staged !== file.staged) {
+    if (current === null || current.path !== file.path || current.side !== file.side) {
       return false;
     }
     // 読み込み中なら、その要求は選択中のファイル（＝この file）のもの
     if (this.unityLoading) return true;
     const view = this.unityView;
-    return view !== null && view.path === file.path && view.staged === file.staged;
+    return view !== null && view.path === file.path && view.staged === (file.side === 'staged');
   }
 
   /**
@@ -1492,7 +1557,8 @@ export class AppState {
     const seq = this.#invalidateUnity();
     this.unityLoading = true;
     try {
-      const result = await this.#ft.unityGetView(id, file.path, file.staged);
+      // Unity モードの一覧はステージ済み／変更の 2 つなので combined は来ない（来ても作業ツリー側で読む）
+      const result = await this.#ft.unityGetView(id, file.path, file.side === 'staged');
       // 追い越された要求の応答は捨てる（要件 12）
       if (seq !== this.#unitySeq) return;
       if (!result.ok) {
@@ -1908,12 +1974,11 @@ export class AppState {
   }
 
   /**
-   * 対応表 #27: ステージした差分だけを stash に保存する。
+   * 対応表 #27: 追跡済みの変更と未追跡ファイルをすべて stash に保存する（決定 31）。
    *
-   * **失敗しても status と一覧を取り直す。** git はステージ分を作業ツリーから
-   * 取り除く段で失敗することがあり、そのとき stash だけはできている
-   * （docs/02-git-command-map.md #27 の実測表）。取り直さないと
-   * 「エラーが出たのに stash が増えている」ことが画面に出ない。
+   * **失敗しても status と一覧を取り直す。** 失敗の理由を問わず、画面を実際の状態へ
+   * 合わせてから利用者に読ませる（`--staged` だった頃は stash だけが積まれる失敗があった。
+   * docs/02-git-command-map.md #27 の実測表 5 行目）。
    */
   async saveStash(): Promise<void> {
     const id = this.activeId;
@@ -2388,7 +2453,8 @@ export class AppState {
    * @returns 操作が成功したあとに呼ぶ、選択を移す関数。
    */
   #selectionPastTarget(target: OperationTargetDto, staged: boolean): () => void {
-    if (this.selected === null || this.selected.staged !== staged) return KEEP_SELECTION;
+    const side: DiffSideDto = staged ? 'staged' : 'unstaged';
+    if (this.selected === null || this.selected.side !== side) return KEEP_SELECTION;
 
     if (target.kind !== 'paths') {
       // 範囲指定はセクションごと空になりうる。素直に選択を解除する
@@ -2401,7 +2467,7 @@ export class AppState {
     const section = staged ? this.staged : this.changes;
     const next = nextSelectionAfterRemoval(section.entries, target.paths);
     return () => {
-      this.selected = next === null ? null : { path: next, staged };
+      this.selected = next === null ? null : { path: next, side };
       if (next === null) this.#invalidateDiff();
     };
   }
@@ -2414,8 +2480,10 @@ export class AppState {
    * 値を指している。移動先の決定は stage() / unstage() 側が行う。
    */
   async toggleStage(file: SelectedFile): Promise<void> {
+    // Stash 保存モードの一覧（combined）はプレビューで、ステージの相手にならない（決定 31）
+    if (file.side === 'combined') return;
     const target: OperationTargetDto = { kind: 'paths', paths: [file.path] };
-    if (file.staged) await this.unstage(target);
+    if (file.side === 'staged') await this.unstage(target);
     else await this.stage(target);
   }
 
@@ -3003,7 +3071,7 @@ export class AppState {
    * （どのみち直後の loadDiff で取り直す）。
    */
   #stillPresent(file: SelectedFile): boolean {
-    const section = file.staged ? this.staged : this.changes;
+    const section = this.#section(groupOf(file.side));
     if (section.entries.some((e) => e?.path === file.path)) return true;
     // 追加読み込み（loadMore）は疎な配列を作るので、length ではなく実体の数を数える
     const loaded = section.entries.reduce<number>((n, e) => (e === undefined ? n : n + 1), 0);
@@ -3016,6 +3084,7 @@ export class AppState {
       summary: this.summary,
       staged: this.staged,
       changes: this.changes,
+      all: this.all,
       selected: this.selected,
       branches: this.branches,
       remotes: this.remotes,
@@ -3039,6 +3108,7 @@ export class AppState {
     this.summary = null;
     this.staged = emptySection();
     this.changes = emptySection();
+    this.all = emptySection();
     this.branches = [];
     this.remotes = [];
     this.selected = null;

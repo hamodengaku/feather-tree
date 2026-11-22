@@ -11,14 +11,14 @@ import {
   type GitVersionCheck,
 } from '@feathertree/core';
 
-/** 実環境に合わせた既定。`--staged` が使える版（決定 31）。 */
+/** 実環境に合わせた既定。 */
 const GIT_2_40: GitVersionCheck = {
   version: { raw: 'git version 2.40.0', major: 2, minor: 40, patch: 0 },
   supported: true,
   warning: null,
 };
 
-/** 最低要求ぴったり。他は動くが Stash 保存だけが使えない版。 */
+/** 最低要求ぴったり。 */
 const GIT_2_25: GitVersionCheck = {
   version: { raw: 'git version 2.25.0', major: 2, minor: 25, patch: 0 },
   supported: true,
@@ -334,7 +334,7 @@ describe('Service (UI が通る経路の統合テスト)', () => {
     expect(service.statusGetSummary(id).counts.staged).toBe(2);
 
     // 3. 差分を確認できる
-    const diff = await service.diffGet(id, 'README.md', false);
+    const diff = await service.diffGet(id, 'README.md', 'unstaged');
     expect(diff?.hunks.length).toBeGreaterThan(0);
 
     // 4. コミットする
@@ -795,7 +795,7 @@ describe('Service (UI が通る経路の統合テスト)', () => {
   it('リポジトリ外のパスを拒否する', async () => {
     const id = await openDemo();
     await expect(service.stage(id, { kind: 'paths', paths: ['../outside.txt'] })).rejects.toThrow();
-    await expect(service.diffGet(id, OUTSIDE_ABSOLUTE, false)).rejects.toThrow();
+    await expect(service.diffGet(id, OUTSIDE_ABSOLUTE, 'unstaged')).rejects.toThrow();
   });
 
   it('存在しないタブを拒否する', async () => {
@@ -1198,7 +1198,7 @@ describe('Service (UI が通る経路の統合テスト)', () => {
   /*
    * Stash 保存モードと解放モード（決定 31 / 対応表 #27〜#31、#45、#46）。
    *
-   * ここで見るのは main の門（バージョン・メッセージ・参照の形・照合・確認）。
+   * ここで見るのは main の門（メッセージ・参照の形・照合・確認）。
    * git 側の挙動そのものは packages/git/test/stash.test.ts が持つ。
    */
   describe('stash（決定 31）', () => {
@@ -1215,21 +1215,22 @@ describe('Service (UI が通る経路の統合テスト)', () => {
       return session.id;
     }
 
-    it('ステージした差分だけが退避され、未ステージの変更は残る（#27 → #2 → #28）', async () => {
+    it('ステージの有無を問わず、変更と未追跡がすべて退避される（#27 → #2 → #28）', async () => {
       const id = await openWithStaged();
+      await write('loose.txt', 'untracked');
+      await service.sessionRefresh(id, 'status');
 
       const saved = await service.stashSave(id, '退避のメモ');
 
       expect(saved.stashes).toHaveLength(1);
       expect(saved.stashes[0]?.ref).toBe('stash@{0}');
       expect(saved.stashes[0]?.message).toContain('退避のメモ');
-      // このアプリが作った stash（親 2 つ）には外部の印を出さない
-      expect(saved.stashes[0]?.staged).toBe(true);
 
-      // ステージ済みは空になり、未ステージの変更はそのまま
-      expect(service.statusGetSummary(id).counts.staged).toBe(0);
-      expect(await readFile(join(dir, 'keep.txt'), 'utf8')).toBe('v2');
+      // 作業ツリーはクリーンになる
+      expect(service.statusGetSummary(id).counts.total).toBe(0);
+      expect(await readFile(join(dir, 'keep.txt'), 'utf8')).toBe('v1');
       expect(await readFile(join(dir, 'stash-me.txt'), 'utf8')).toBe('v1');
+      await expect(stat(join(dir, 'loose.txt'))).rejects.toThrow();
     });
 
     it('中身は oid で読む（変更ファイル一覧と、その 1 ファイルの diff）', async () => {
@@ -1240,7 +1241,10 @@ describe('Service (UI が通る経路の統合テスト)', () => {
       const ref = { index: entry?.index ?? 0, oid: entry?.oid ?? '' };
 
       const files = await service.stashGetFiles(id, ref);
-      expect(files).toEqual([{ status: 'M', path: 'stash-me.txt', origPath: null }]);
+      expect(files).toEqual([
+        { status: 'M', path: 'keep.txt', origPath: null },
+        { status: 'M', path: 'stash-me.txt', origPath: null },
+      ]);
 
       const diff = await service.stashGetDiff(id, ref, 'stash-me.txt');
       expect(diff?.path).toBe('stash-me.txt');
@@ -1342,28 +1346,48 @@ describe('Service (UI が通る経路の統合テスト)', () => {
     });
 
     /*
-     * `--staged` は git 2.35 以降にしかない。最低要求（2.25）は上げず、
-     * **保存だけ**を止める（決定 31）。renderer の出し分けに任せず main が拒否する。
+     * Stash 保存モードのプレビュー（決定 31 / 対応表 #52）。1 パス 1 行の一覧と、
+     * HEAD → 作業ツリーの 1 本の diff。index を挟まないので hunk の操作はさせない。
      */
-    it('git 2.25 では保存だけが使えず、一覧や展開は使える', async () => {
+    it('1 パス 1 行の一覧と、HEAD → 作業ツリーの diff を出す（hunk は操作できない）', async () => {
       const id = await openWithStaged();
-      const saved = await service.stashSave(id, '2.40 では作れる');
+      // stash-me.txt をステージ後にさらに編集して、ステージ済みかつ未ステージ（MM）にする
+      await write('stash-me.txt', 'v3');
+      await service.sessionRefresh(id, 'status');
 
-      gitVersion = GIT_2_25;
-      expect(service.appGetEnvironment().supportsStagedStash).toBe(false);
-      await expect(service.stashSave(id, '2.25 では作れない')).rejects.toThrow(/2\.35 以降/);
+      const all = service.statusGetPage(id, { offset: 0, limit: 50, filter: { group: 'all' } });
+      expect(all.entries.map((e) => e.path).sort()).toEqual(['keep.txt', 'stash-me.txt']);
+      const staged = service.statusGetPage(id, { offset: 0, limit: 50, filter: { group: 'staged' } });
+      const changes = service.statusGetPage(id, { offset: 0, limit: 50, filter: { group: 'changes' } });
+      expect(staged.entries.map((e) => e.path)).toContain('stash-me.txt');
+      expect(changes.entries.map((e) => e.path)).toContain('stash-me.txt');
 
-      // 読むのと展開するのは 2.25 でもできる（--staged を使わないため）
-      expect(await service.stashList(id)).toHaveLength(1);
-      const popped = await service.stashApply(id, {
-        stash: { index: 0, oid: saved.stashes[0]?.oid ?? '' },
-        drop: true,
-      });
-      expect(popped.stashes).toHaveLength(0);
+      const diff = await service.diffGet(id, 'stash-me.txt', 'combined');
+      const texts = diff?.hunks.flatMap((h) => h.lines.map((l) => l.kind + ':' + l.text)) ?? [];
+      // HEAD（v1）から作業ツリー（v3）へ。index の v2 は出てこない
+      expect(texts).toContain('removed:v1');
+      expect(texts).toContain('added:v3');
+      expect(texts.some((t) => t.endsWith(':v2'))).toBe(false);
+      expect(diff?.hunkStageable).toBe(false);
     });
 
-    it('環境は 2.40 なら使えると報告する', () => {
-      expect(service.appGetEnvironment().supportsStagedStash).toBe(true);
+    it('diff の指定（side）が壊れていれば git を打たずに拒否する', async () => {
+      const id = await openWithStaged();
+      await expect(
+        service.diffGet(id, 'keep.txt', 'HEAD~1' as unknown as 'combined'),
+      ).rejects.toMatchObject({ dto: { kind: 'internal' } });
+    });
+
+    /*
+     * 2026-11-01 まで（`--staged`）は git 2.35 未満で保存を止めていた。
+     * 素の `stash push` は最低要求（2.25）で使えるので、もう止めない。
+     */
+    it('git 2.25 でも保存できる', async () => {
+      const id = await openWithStaged();
+      gitVersion = GIT_2_25;
+
+      const saved = await service.stashSave(id, '2.25 でも作れる');
+      expect(saved.stashes).toHaveLength(1);
     });
   });
 

@@ -60,8 +60,10 @@ describe('エラーメッセージのマッピング', () => {
     ['error: Your local changes to the following files would be overwritten by checkout:', '未コミットの変更が上書きされるため'],
     ['error: Your local changes to the following files would be overwritten by merge:', '未コミットの変更が上書きされるため'],
     // stash（決定 31 / 対応表 #27〜#31）
-    ['error: t.txt: patch does not apply\nCannot remove worktree changes', 'stash は作成済みです'],
-    ['No staged changes', 'ステージした変更がありません'],
+    [
+      'loose.txt already exists, no checkout\nerror: could not restore untracked files from stash',
+      'それ以外の変更は戻っており、stash は残っています',
+    ],
     ['You do not have the initial commit yet', 'まだコミットが 1 つもないため'],
     ["error: 'abc1234' is not a stash reference", 'その stash が見つかりません'],
     ['error: stash@{3} is not a valid reference', 'その stash が見つかりません'],

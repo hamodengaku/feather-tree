@@ -191,8 +191,8 @@ export function registerHandlers(ctx: AppContext, getWindow: () => BrowserWindow
     service.commit(id, req, confirmed),
   );
 
-  bind(CHANNELS.diffGet, (id: string, path: string, staged: boolean) =>
-    service.diffGet(id, path, staged),
+  bind(CHANNELS.diffGet, (id: string, path: string, side: Parameters<Service['diffGet']>[2]) =>
+    service.diffGet(id, path, side),
   );
   bind(CHANNELS.conflictGet, (id: string, path: string) => service.conflictGet(id, path));
   bind(CHANNELS.unityGetView, (id: string, path: string, staged: boolean) =>

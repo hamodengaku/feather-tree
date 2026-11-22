@@ -78,7 +78,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
 
   it('hunk を 1 つステージすると status が進み、残りは未ステージのまま', async () => {
     const { session, ops } = await openWithThreeHunks();
-    const diff = await session.getDiff('a.txt', false);
+    const diff = await session.getDiff('a.txt', 'unstaged');
     const hunk = diff?.hunks[1];
     expect(hunk).toBeDefined();
 
@@ -89,15 +89,15 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
     expect(outcome.affected).toBe(2);
     expect(outcome.statusSeq).toBe(session.statusSeq);
 
-    const staged = await session.getDiff('a.txt', true);
+    const staged = await session.getDiff('a.txt', 'staged');
     expect(staged?.hunks).toHaveLength(1);
-    const rest = await session.getDiff('a.txt', false);
+    const rest = await session.getDiff('a.txt', 'unstaged');
     expect(rest?.hunks).toHaveLength(2);
   });
 
   it('実行ログに diff → apply → status の順で残る（3 プロセスの内訳が見える）', async () => {
     const { session, ops } = await openWithThreeHunks();
-    const diff = await session.getDiff('a.txt', false);
+    const diff = await session.getDiff('a.txt', 'unstaged');
     const hunk = diff!.hunks[0]!;
     const before = commandLog.size;
 
@@ -114,7 +114,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
 
   it('ヘッダが変わっていたら適用せずに StaleDiffError', async () => {
     const { session, ops } = await openWithThreeHunks();
-    const diff = await session.getDiff('a.txt', false);
+    const diff = await session.getDiff('a.txt', 'unstaged');
     const hunk = diff!.hunks[0]!;
 
     await expect(
@@ -123,13 +123,13 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
       ]),
     ).rejects.toBeInstanceOf(StaleDiffError);
 
-    const staged = await session.getDiff('a.txt', true);
+    const staged = await session.getDiff('a.txt', 'staged');
     expect(staged?.hunks ?? []).toHaveLength(0);
   });
 
   it('行数が変わっていたら StaleDiffError', async () => {
     const { session, ops } = await openWithThreeHunks();
-    const diff = await session.getDiff('a.txt', false);
+    const diff = await session.getDiff('a.txt', 'unstaged');
     const hunk = diff!.hunks[0]!;
 
     await expect(
@@ -139,7 +139,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
 
   it('存在しない hunk を指しても StaleDiffError（適用前に弾く）', async () => {
     const { session, ops } = await openWithThreeHunks();
-    const diff = await session.getDiff('a.txt', false);
+    const diff = await session.getDiff('a.txt', 'unstaged');
     const hunk = diff!.hunks[0]!;
 
     await expect(
@@ -151,7 +151,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
 
   it('外部でファイルが書き換わっていたら StaleDiffError', async () => {
     const { session, ops } = await openWithThreeHunks();
-    const diff = await session.getDiff('a.txt', false);
+    const diff = await session.getDiff('a.txt', 'unstaged');
     const hunk = diff!.hunks[0]!;
 
     // 表示したあとにファイルが変わる（決定 14 によりアプリは気付けない）
@@ -172,7 +172,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
 
     const session = await manager.open(dir);
     const ops = new SessionOperations(session);
-    const diff = await session.getDiff('new.txt', false);
+    const diff = await session.getDiff('new.txt', 'unstaged');
     const hunk = diff!.hunks[0]!;
 
     await expect(
@@ -187,7 +187,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
     await git(dir, ['add', 'a.txt']);
     await session.refreshStatus();
 
-    const staged = await session.getDiff('a.txt', true);
+    const staged = await session.getDiff('a.txt', 'staged');
     expect(staged?.hunks).toHaveLength(3);
     const hunk = staged!.hunks[1]!;
 
@@ -195,7 +195,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
       { index: 1, header: hunk.header, lineCount: hunk.lines.length, lines: null },
     ]);
 
-    const after = await session.getDiff('a.txt', true);
+    const after = await session.getDiff('a.txt', 'staged');
     expect(after?.hunks).toHaveLength(2);
   });
 

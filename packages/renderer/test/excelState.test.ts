@@ -59,7 +59,7 @@ describe('差分モードの Excel（行単位の比較）', () => {
   it('Excel を選ぶと diffGet ではなく excelGetRowDiff を呼ぶ', async () => {
     const { app, bridge } = await boot();
     bridge.calls.length = 0;
-    await app.select({ path: 'data/item.xlsx', staged: false });
+    await app.select({ path: 'data/item.xlsx', side: 'unstaged' });
     expect(names(bridge)).toContain('excelGetRowDiff');
     expect(names(bridge)).not.toContain('diffGet');
     expect(app.excelRowDiff?.path).toBe('data/item.xlsx');
@@ -68,18 +68,18 @@ describe('差分モードの Excel（行単位の比較）', () => {
 
   it('Excel 以外は従来どおり diffGet で、行単位の比較は消える', async () => {
     const { app, bridge } = await boot();
-    await app.select({ path: 'data/item.xlsx', staged: false });
+    await app.select({ path: 'data/item.xlsx', side: 'unstaged' });
     bridge.calls.length = 0;
-    await app.select({ path: 'src/a.ts', staged: false });
+    await app.select({ path: 'src/a.ts', side: 'unstaged' });
     expect(names(bridge)).toContain('diffGet');
     expect(app.excelRowDiff).toBeNull();
   });
 
   it('同じ Excel を選び直しても取り直さない', async () => {
     const { app, bridge } = await boot();
-    await app.select({ path: 'data/item.xlsx', staged: false });
+    await app.select({ path: 'data/item.xlsx', side: 'unstaged' });
     bridge.calls.length = 0;
-    await app.select({ path: 'data/item.xlsx', staged: false });
+    await app.select({ path: 'data/item.xlsx', side: 'unstaged' });
     expect(names(bridge)).not.toContain('excelGetRowDiff');
   });
 
@@ -102,7 +102,7 @@ describe('Excel 差分モードへ入る', () => {
 
   it('差分モードで選んでいた Excel を開いた状態で入る', async () => {
     const { app } = await boot();
-    await app.select({ path: 'data/item.xlsx', staged: false });
+    await app.select({ path: 'data/item.xlsx', side: 'unstaged' });
     await app.enterExcelMode();
     expect(app.excel.selectedPath).toBe('data/item.xlsx');
   });
@@ -242,7 +242,7 @@ describe('Excel 差分モードの読み込み', () => {
 
     await app.setViewMode('diff');
     bridge.excelViewError = { kind: 'cancelled', message: '操作を中断しました。' };
-    await app.select({ path: 'data/item.xlsx', staged: false });
+    await app.select({ path: 'data/item.xlsx', side: 'unstaged' });
     expect(app.diffError).toBeNull();
     expect(app.errorLog).toHaveLength(0);
   });

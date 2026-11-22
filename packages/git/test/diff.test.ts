@@ -4,7 +4,7 @@ import { commitAll, createFixture, type Fixture } from './fixture.js';
 
 const LF = String.fromCharCode(10);
 
-describe('diff (対応表 #18 / #19)', () => {
+describe('diff (対応表 #18 / #19 / #52)', () => {
   let fx: Fixture;
 
   beforeEach(async () => {
@@ -20,7 +20,7 @@ describe('diff (対応表 #18 / #19)', () => {
     await commitAll(fx, 'init');
     await fx.write('a.txt', ['one', 'TWO', 'three'].join(LF) + LF);
 
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
     expect(diff).not.toBeNull();
     expect(diff?.binary).toBe(false);
     expect(diff?.hunks).toHaveLength(1);
@@ -42,10 +42,35 @@ describe('diff (対応表 #18 / #19)', () => {
     await fx.write('a.txt', 'staged' + LF);
     await fx.run('add', 'a.txt');
 
-    const staged = await getFileDiff(fx.ctx, 'a.txt', true);
-    const unstaged = await getFileDiff(fx.ctx, 'a.txt', false);
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged');
+    const unstaged = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
     expect(staged?.hunks).toHaveLength(1);
     expect(unstaged).toBeNull();
+  });
+
+  /*
+   * #52（Stash 保存モードのプレビュー。決定 31）。ステージ済みの変更と未ステージの変更が
+   * 1 本の diff に入る——#18 / #19 の 2 本に分けると「別々のものが退避される」と読まれる。
+   */
+  it('combined は HEAD → 作業ツリーの 1 本で、ステージの有無を問わない', async () => {
+    await fx.write('a.txt', ['one', 'two', 'three', 'four', 'five', 'six'].join(LF) + LF);
+    await commitAll(fx, 'init');
+    await fx.write('a.txt', ['ONE', 'two', 'three', 'four', 'five', 'six'].join(LF) + LF);
+    await fx.run('add', 'a.txt');
+    await fx.write('a.txt', ['ONE', 'two', 'three', 'four', 'five', 'SIX'].join(LF) + LF);
+
+    const combined = await getFileDiff(fx.ctx, 'a.txt', 'combined', { contextLines: 1 });
+    const added = combined?.hunks.flatMap((h) => h.lines.filter((l) => l.kind === 'added').map((l) => l.text));
+    expect(added).toEqual(['ONE', 'SIX']);
+    // 2 本に分けるとそれぞれ片方しか入らない
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged', { contextLines: 1 });
+    expect(staged?.hunks.flatMap((h) => h.lines.filter((l) => l.kind === 'added').map((l) => l.text))).toEqual(['ONE']);
+  });
+
+  it('combined はコミットが 1 つも無いと失敗する（HEAD が無い）', async () => {
+    await fx.write('a.txt', 'one' + LF);
+    await fx.run('add', 'a.txt');
+    await expect(getFileDiff(fx.ctx, 'a.txt', 'combined')).rejects.toThrow();
   });
 
   it('日本語ファイル名・日本語内容を扱える', async () => {
@@ -53,7 +78,7 @@ describe('diff (対応表 #18 / #19)', () => {
     await commitAll(fx, 'init');
     await fx.write('日本語 ファイル.txt', 'かきくけこ' + LF);
 
-    const diff = await getFileDiff(fx.ctx, '日本語 ファイル.txt', false);
+    const diff = await getFileDiff(fx.ctx, '日本語 ファイル.txt', 'unstaged');
     expect(diff?.path).toBe('日本語 ファイル.txt');
     const lines = diff?.hunks[0]?.lines ?? [];
     expect(lines.find((l) => l.kind === 'removed')?.text).toBe('あいうえお');
@@ -66,7 +91,7 @@ describe('diff (対応表 #18 / #19)', () => {
     await commitAll(fx, 'init');
     await fx.write('bin.dat', Buffer.from([0x00, 0x09, 0x02, 0xfe, 0x00]).toString('latin1'));
 
-    const diff = await getFileDiff(fx.ctx, 'bin.dat', false);
+    const diff = await getFileDiff(fx.ctx, 'bin.dat', 'unstaged');
     expect(diff?.binary).toBe(true);
     expect(diff?.hunks).toHaveLength(0);
   });
@@ -115,7 +140,7 @@ describe('diff (対応表 #18 / #19)', () => {
     await commitAll(fx, 'init');
     await fx.write('mixed.txt', 'a' + CRLF + 'B' + LF + 'c' + LF);
 
-    const diff = await getFileDiff(fx.ctx, 'mixed.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'mixed.txt', 'unstaged');
     const lines = diff?.hunks[0]?.lines ?? [];
     expect(lines.find((l) => l.kind === 'added')?.text).toBe('B');
     expect(lines.find((l) => l.kind === 'removed')?.text).toBe('b');
@@ -138,7 +163,7 @@ describe('パッチ再構成のためのファイルヘッダ保存 (対応表 #
     await commitAll(fx, 'init');
     await fx.write('a.txt', ['one', 'TWO'].join(LF) + LF);
 
-    const diff = await getFileDiff(fx.ctx, 'a.txt', false);
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged');
     const pre = diff?.preamble ?? [];
     expect(pre[0]).toBe('diff --git a/a.txt b/a.txt');
     expect(pre.some((l) => l.startsWith('index '))).toBe(true);
@@ -154,7 +179,7 @@ describe('パッチ再構成のためのファイルヘッダ保存 (対応表 #
     await fx.write('新規 ファイル.txt', 'hello' + LF);
     await fx.run('add', '新規 ファイル.txt');
 
-    const diff = await getFileDiff(fx.ctx, '新規 ファイル.txt', true);
+    const diff = await getFileDiff(fx.ctx, '新規 ファイル.txt', 'staged');
     const pre = diff?.preamble ?? [];
     expect(pre.some((l) => l.startsWith('new file mode'))).toBe(true);
     // 空白入りの日本語パスもそのまま保存される（自前で組み立てない理由）
@@ -166,7 +191,7 @@ describe('パッチ再構成のためのファイルヘッダ保存 (対応表 #
     await commitAll(fx, 'init');
     await fx.run('mv', 'old.txt', 'new.txt');
 
-    const diff = await getFileDiff(fx.ctx, 'new.txt', true);
+    const diff = await getFileDiff(fx.ctx, 'new.txt', 'staged');
     const pre = diff?.preamble ?? [];
     // `diff -- <新パス>` は元パスを見られないので rename を検出できない。
     // 結果として new file 扱いになり、hunk 単位の操作は「ファイル全体の追加」として拒否される

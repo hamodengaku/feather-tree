@@ -39,7 +39,9 @@ describe('起動', () => {
     expect(app.activeId).toBe('s1');
     expect(app.staged.total).toBe(1);
     expect(app.changes.total).toBe(2);
-    expect(bridge.countOf('statusGetPage')).toBe(2);
+    expect(app.all.total).toBe(3);
+    // ステージ済み・変更・1 パス 1 行（Stash 保存モード用）の 3 つ。どれも git は動かない
+    expect(bridge.countOf('statusGetPage')).toBe(3);
   });
 
   it('git が無い環境では gitPath が null になる', async () => {
@@ -54,7 +56,6 @@ describe('起動', () => {
             gitSource: null,
             gitVersion: null,
             sshPath: null,
-            supportsStagedStash: false,
             warning: 'git が見つかりません',
           },
         }),
@@ -675,10 +676,10 @@ describe('ステージングとコミット', () => {
       b.changes = [entry('a.txt')];
     });
 
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     expect(app.selected?.path).toBe('a.txt');
-    expect(bridge.lastArgsOf('diffGet')).toEqual(['s1', 'a.txt', false]);
+    expect(bridge.lastArgsOf('diffGet')).toEqual(['s1', 'a.txt', 'unstaged']);
   });
 
   /*
@@ -690,7 +691,7 @@ describe('ステージングとコミット', () => {
       b.changes = [entry('c.txt', { kind: 'unmerged', staged: 'U', worktree: 'U' })];
     });
 
-    await app.select({ path: 'c.txt', staged: false });
+    await app.select({ path: 'c.txt', side: 'unstaged' });
 
     expect(app.selectedUnmerged).toBe(true);
     expect(bridge.lastArgsOf('conflictGet')).toEqual(['s1', 'c.txt']);
@@ -704,7 +705,7 @@ describe('ステージングとコミット', () => {
       b.changes = [entry('c.txt', { kind: 'unmerged', staged: 'U', worktree: 'U' })];
     });
 
-    await app.select({ path: 'c.txt', staged: false });
+    await app.select({ path: 'c.txt', side: 'unstaged' });
     const section = app.conflict?.sections[0];
     if (section === undefined) throw new Error('衝突が取れていない');
 
@@ -726,10 +727,10 @@ describe('ステージングとコミット', () => {
     const { app, bridge } = await boot((b) => {
       b.changes = [entry('a.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
     const before = bridge.countOf('diffGet');
 
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     expect(bridge.countOf('diffGet')).toBe(before);
   });
@@ -739,13 +740,13 @@ describe('ステージングとコミット', () => {
       b.changes = [entry('a.txt')];
       b.staged = [entry('a.txt', { staged: 'M' })];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
     const before = bridge.countOf('diffGet');
 
-    await app.select({ path: 'a.txt', staged: true });
+    await app.select({ path: 'a.txt', side: 'staged' });
 
     expect(bridge.countOf('diffGet')).toBe(before + 1);
-    expect(bridge.lastArgsOf('diffGet')).toEqual(['s1', 'a.txt', true]);
+    expect(bridge.lastArgsOf('diffGet')).toEqual(['s1', 'a.txt', 'staged']);
   });
 
   /*
@@ -757,10 +758,10 @@ describe('ステージングとコミット', () => {
     const { app, bridge } = await boot((b) => {
       b.changes = [entry('c.txt', { kind: 'unmerged', staged: 'U', worktree: 'U' })];
     });
-    await app.select({ path: 'c.txt', staged: false });
+    await app.select({ path: 'c.txt', side: 'unstaged' });
     const before = bridge.countOf('conflictGet');
 
-    await app.select({ path: 'c.txt', staged: false });
+    await app.select({ path: 'c.txt', side: 'unstaged' });
 
     expect(bridge.countOf('conflictGet')).toBe(before);
   });
@@ -779,10 +780,10 @@ describe('ステージングとコミット', () => {
         });
       },
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
     expect(attempts).toBe(1);
 
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     expect(attempts).toBe(2);
   });
@@ -953,7 +954,7 @@ describe('ステージ切替と、そのあとの選択位置', () => {
       b.changes = [entry('a.txt')];
     });
 
-    await app.toggleStage({ path: 'a.txt', staged: false });
+    await app.toggleStage({ path: 'a.txt', side: 'unstaged' });
 
     expect(bridge.countOf('stage')).toBe(1);
     expect(bridge.lastArgsOf('stage')?.[1]).toEqual({ kind: 'paths', paths: ['a.txt'] });
@@ -965,7 +966,7 @@ describe('ステージ切替と、そのあとの選択位置', () => {
       b.staged = [entry('a.txt', { staged: 'M' })];
     });
 
-    await app.toggleStage({ path: 'a.txt', staged: true });
+    await app.toggleStage({ path: 'a.txt', side: 'staged' });
 
     expect(bridge.countOf('unstage')).toBe(1);
     expect(app.changes.entries.some((e) => e?.path === 'a.txt')).toBe(true);
@@ -975,11 +976,11 @@ describe('ステージ切替と、そのあとの選択位置', () => {
     const { app } = await boot((b) => {
       b.changes = [entry('a.txt'), entry('b.txt'), entry('c.txt')];
     });
-    await app.select({ path: 'b.txt', staged: false });
+    await app.select({ path: 'b.txt', side: 'unstaged' });
 
-    await app.toggleStage({ path: 'b.txt', staged: false });
+    await app.toggleStage({ path: 'b.txt', side: 'unstaged' });
 
-    expect(app.selected).toEqual({ path: 'c.txt', staged: false });
+    expect(app.selected).toEqual({ path: 'c.txt', side: 'unstaged' });
   });
 
   it('選択が移るのはステージが済んだあと（git を投げる時点ではまだ元の行）', async () => {
@@ -994,32 +995,32 @@ describe('ステージ切替と、そのあとの選択位置', () => {
         return base.stage(id, target);
       },
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
-    await app.toggleStage({ path: 'a.txt', staged: false });
+    await app.toggleStage({ path: 'a.txt', side: 'unstaged' });
 
-    expect(selectedWhenStaging).toEqual({ path: 'a.txt', staged: false });
-    expect(app.selected).toEqual({ path: 'b.txt', staged: false });
+    expect(selectedWhenStaging).toEqual({ path: 'a.txt', side: 'unstaged' });
+    expect(app.selected).toEqual({ path: 'b.txt', side: 'unstaged' });
   });
 
   it('一番下をステージすると 1 行上へ移る', async () => {
     const { app } = await boot((b) => {
       b.changes = [entry('a.txt'), entry('b.txt'), entry('c.txt')];
     });
-    await app.select({ path: 'c.txt', staged: false });
+    await app.select({ path: 'c.txt', side: 'unstaged' });
 
-    await app.toggleStage({ path: 'c.txt', staged: false });
+    await app.toggleStage({ path: 'c.txt', side: 'unstaged' });
 
-    expect(app.selected).toEqual({ path: 'b.txt', staged: false });
+    expect(app.selected).toEqual({ path: 'b.txt', side: 'unstaged' });
   });
 
   it('最後の 1 件をステージすると選択が外れる', async () => {
     const { app } = await boot((b) => {
       b.changes = [entry('a.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
-    await app.toggleStage({ path: 'a.txt', staged: false });
+    await app.toggleStage({ path: 'a.txt', side: 'unstaged' });
 
     expect(app.selected).toBeNull();
     expect(app.diff).toBeNull();
@@ -1029,18 +1030,18 @@ describe('ステージ切替と、そのあとの選択位置', () => {
     const { app } = await boot((b) => {
       b.changes = [entry('a.txt'), entry('b.txt'), entry('c.txt'), entry('d.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     await app.stage({ kind: 'paths', paths: ['a.txt', 'b.txt', 'c.txt'] });
 
-    expect(app.selected).toEqual({ path: 'd.txt', staged: false });
+    expect(app.selected).toEqual({ path: 'd.txt', side: 'unstaged' });
   });
 
   it('すべてステージでは選択を解除する', async () => {
     const { app } = await boot((b) => {
       b.changes = [entry('a.txt'), entry('b.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     await app.stage({ kind: 'filtered', filter: { group: 'changes' } });
 
@@ -1052,11 +1053,11 @@ describe('ステージ切替と、そのあとの選択位置', () => {
       b.changes = [entry('a.txt'), entry('b.txt')];
       b.staged = [entry('z.txt', { staged: 'M' })];
     });
-    await app.select({ path: 'z.txt', staged: true });
+    await app.select({ path: 'z.txt', side: 'staged' });
 
     await app.stage({ kind: 'paths', paths: ['a.txt'] });
 
-    expect(app.selected).toEqual({ path: 'z.txt', staged: true });
+    expect(app.selected).toEqual({ path: 'z.txt', side: 'staged' });
   });
 
   it('失敗したときは選択を動かさない（ステージできていないので、そのファイルに留まる）', async () => {
@@ -1070,11 +1071,11 @@ describe('ステージ切替と、そのあとの選択位置', () => {
           error: { kind: 'git-failed' as const, message: '失敗しました' },
         }),
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
-    await app.toggleStage({ path: 'a.txt', staged: false });
+    await app.toggleStage({ path: 'a.txt', side: 'unstaged' });
 
-    expect(app.selected).toEqual({ path: 'a.txt', staged: false });
+    expect(app.selected).toEqual({ path: 'a.txt', side: 'unstaged' });
     expect(app.error?.message).toBe('失敗しました');
   });
 });
@@ -1444,13 +1445,13 @@ describe('diff の取得競合', () => {
     });
 
     // a → b と続けて選ぶ。a の応答のほうが後に届く状況を作る
-    const first = app.select({ path: 'a.txt', staged: false });
+    const first = app.select({ path: 'a.txt', side: 'unstaged' });
     bridge.diffDelayMs = 1;
-    const second = app.select({ path: 'b.txt', staged: false });
+    const second = app.select({ path: 'b.txt', side: 'unstaged' });
     await Promise.all([first, second]);
     await new Promise((r) => setTimeout(r, 40));
 
-    expect(app.selected).toEqual({ path: 'b.txt', staged: false });
+    expect(app.selected).toEqual({ path: 'b.txt', side: 'unstaged' });
     expect(app.diff?.path).toBe('b.txt');
     expect(app.diffLoading).toBe(false);
   });
@@ -1461,7 +1462,7 @@ describe('diff の取得競合', () => {
       b.diffDelayMs = 20;
     });
 
-    const pending = app.select({ path: 'a.txt', staged: false });
+    const pending = app.select({ path: 'a.txt', side: 'unstaged' });
     await app.stage({ kind: 'filtered', filter: { group: 'changes' } });
     await pending;
     await new Promise((r) => setTimeout(r, 40));
@@ -1487,12 +1488,12 @@ describe('hunk / 行単位のステージ (対応表 #33 / #34)', () => {
     let app: AppState | null = null;
     app = await load({
       ...base,
-      diffGet: (id, path, staged) => {
+      diffGet: (id, path, side) => {
         if (app !== null) seen.push({ loading: app.diffLoading, shown: app.diff?.path ?? null });
-        return base.diffGet(id, path, staged);
+        return base.diffGet(id, path, side);
       },
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
     seen.length = 0;
 
     await app.stageHunks([hunk]);
@@ -1507,9 +1508,9 @@ describe('hunk / 行単位のステージ (対応表 #33 / #34)', () => {
     const { app } = await boot((b) => {
       b.changes = [entry('a.txt'), entry('b.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
-    const pending = app.select({ path: 'b.txt', staged: false });
+    const pending = app.select({ path: 'b.txt', side: 'unstaged' });
     expect(app.diffLoading).toBe(true);
     await pending;
     expect(app.diffLoading).toBe(false);
@@ -1519,7 +1520,7 @@ describe('hunk / 行単位のステージ (対応表 #33 / #34)', () => {
     const { app, bridge } = await boot((b) => {
       b.changes = [entry('a.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     await app.stageHunks([hunk]);
 
@@ -1531,7 +1532,7 @@ describe('hunk / 行単位のステージ (対応表 #33 / #34)', () => {
     const { app, bridge } = await boot((b) => {
       b.staged = [entry('a.txt', { staged: 'M' })];
     });
-    await app.select({ path: 'a.txt', staged: true });
+    await app.select({ path: 'a.txt', side: 'staged' });
 
     await app.unstageHunks([hunk]);
 
@@ -1545,7 +1546,7 @@ describe('hunk / 行単位のステージ (対応表 #33 / #34)', () => {
     });
 
     await app.stageHunks([hunk]);
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
     await app.stageHunks([]);
 
     expect(bridge.countOf('stageHunks')).toBe(0);
@@ -1555,12 +1556,12 @@ describe('hunk / 行単位のステージ (対応表 #33 / #34)', () => {
     const { app, bridge } = await boot((b) => {
       b.changes = [entry('a.txt'), entry('b.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
     const before = bridge.countOf('diffGet');
 
     await app.stageHunks([hunk]);
 
-    expect(app.selected).toEqual({ path: 'a.txt', staged: false });
+    expect(app.selected).toEqual({ path: 'a.txt', side: 'unstaged' });
     expect(bridge.countOf('statusGetSummary')).toBeGreaterThan(0);
     expect(bridge.countOf('diffGet')).toBeGreaterThan(before);
   });
@@ -2887,11 +2888,11 @@ describe('選択の維持（ページング）と diff の失敗', () => {
     });
     // 仮想リストのスクロールで 2 ページ目を読み、その中の 1 件を選ぶ
     await app.loadMore('changes', 200);
-    await app.select({ path: 'f250.txt', staged: false });
+    await app.select({ path: 'f250.txt', side: 'unstaged' });
 
     await app.refresh('full');
 
-    expect(app.selected).toEqual({ path: 'f250.txt', staged: false });
+    expect(app.selected).toEqual({ path: 'f250.txt', side: 'unstaged' });
   });
 
   it('追加ページの要求中に来た次の要求は捨てる（スクロール中に要求が重ならない）', async () => {
@@ -2936,7 +2937,7 @@ describe('選択の維持（ページング）と diff の失敗', () => {
     const { app, bridge } = await boot((b) => {
       b.changes = [entry('a.txt'), entry('b.txt')];
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     // 外部（ターミナル）で a.txt の変更が無くなった
     bridge.changes = [entry('b.txt')];
@@ -2958,7 +2959,7 @@ describe('選択の維持（ページング）と diff の失敗', () => {
         }),
     });
 
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
 
     expect(app.diff).toBeNull();
     expect(app.diffError?.message).toBe('差分を取得できませんでした');
@@ -2976,7 +2977,7 @@ describe('選択の維持（ページング）と diff の失敗', () => {
           error: { kind: 'git-failed' as const, message: '差分を取得できませんでした' },
         }),
     });
-    await app.select({ path: 'a.txt', staged: false });
+    await app.select({ path: 'a.txt', side: 'unstaged' });
     expect(app.diffError).not.toBeNull();
 
     await app.stage({ kind: 'filtered', filter: { group: 'changes' } });

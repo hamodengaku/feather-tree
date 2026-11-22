@@ -12,11 +12,8 @@ export { findOnPath } from './env/pathSearch.js';
 export { augmentPathForMac } from './env/macPath.js';
 export {
   checkGitVersion,
-  supportsStagedStash,
   MIN_GIT_MAJOR,
   MIN_GIT_MINOR,
-  MIN_STAGED_STASH_MAJOR,
-  MIN_STAGED_STASH_MINOR,
 } from './env/gitVersion.js';
 export type { GitVersionCheck } from './env/gitVersion.js';
 

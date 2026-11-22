@@ -78,7 +78,7 @@
     <p class="empty">読み込み中…</p>
   {:else if app.stashes.length === 0}
     <p class="empty">
-      stash はありません。Stash 保存モードで、ステージした差分だけを退避できます。
+      stash はありません。Stash 保存モードで、変更と未追跡ファイルをすべて退避できます。
     </p>
   {:else}
     <div class="list" role="listbox" aria-label="stash の一覧">
@@ -108,16 +108,6 @@
             {#if parts.on !== null}<span class="on">{parts.on}:</span>{/if}
             {parts.text}
           </span>
-          <!--
-            このアプリ以外で作られた stash（親が 3 つ＝ -u 付き）には印を出す。
-            中身の出方が違う（未追跡としてだけ入っているファイルがありうる）ので、
-            「同じ見た目でも由来が違う」ことを黙らない
-          -->
-          {#if !entry.staged}
-            <span class="foreign" title="FeatherTree 以外で作られた stash（未追跡ファイルを含みます）">
-              外部
-            </span>
-          {/if}
           <span class="at">{dateText(entry.authoredAt)}</span>
         </div>
       {/each}
@@ -267,15 +257,6 @@
   /* `On main:` の部分。読み飛ばせるように本文より弱く出す。 */
   .on {
     color: var(--app-text-muted);
-  }
-
-  .foreign {
-    flex: 0 0 auto;
-    padding: 0 6px;
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    color: var(--app-text-muted);
-    font-size: var(--app-font-size-mono);
   }
 
   .at {

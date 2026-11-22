@@ -38,6 +38,17 @@ describe('グループ分けとフィルタ', () => {
     expect(filterEntries(sample, { group: 'unmerged' }).map((e) => e.path)).toEqual(['conflict.txt']);
   });
 
+  /*
+   * Stash 保存モード（決定 31）。ステージ済みかつ未ステージの変更もある Scripts/c.cs（AM）は
+   * staged と changes の両方に出るが、all では 1 行だけ。
+   */
+  it('all グループは変更のあるパスすべてを 1 回ずつ', () => {
+    const paths = filterEntries(sample, { group: 'all' }).map((e) => e.path);
+    expect(paths).toEqual(['Assets/a.png', 'Assets/b.png', 'Scripts/c.cs', 'untracked.txt', 'conflict.txt']);
+    expect(filterEntries(sample, { group: 'staged' }).map((e) => e.path)).toContain('Scripts/c.cs');
+    expect(filterEntries(sample, { group: 'changes' }).map((e) => e.path)).toContain('Scripts/c.cs');
+  });
+
   it('パスの部分一致は大文字小文字を無視する', () => {
     expect(filterEntries(sample, { query: 'assets/' }).map((e) => e.path)).toEqual([
       'Assets/a.png',

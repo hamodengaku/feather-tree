@@ -32,25 +32,27 @@ async function runWrite(ctx: GitContext, args: readonly string[], label: readonl
 }
 
 /**
- * 対応表 #27: **ステージした差分だけ**を stash に退避する（決定 31）。
+ * 対応表 #27: 追跡済みの変更（ステージの有無を問わない）と未追跡ファイルを**すべて**
+ * stash に退避する（決定 31。2026-11-01 改訂）。
  *
- * `--staged` は「index に載っているものだけ」なので、`git add` 済みの未追跡ファイルも入る
- * （＝「追跡／未追跡を問わず」を素の git の機能だけで満たせる）。**`--include-untracked` は付けない**
- * ——あれは「未追跡を全部」であり、選んだものだけという要件と両立しない。
+ * `--include-untracked` が入れるのは ignore されていない未追跡だけ（ignore 済みまで入れる
+ * `--all` は付けない）。変更一覧（#2）も `--ignored` なしなので、画面に出ているものと一致する。
  *
- * **失敗しても stash だけはできていることがある。** ステージした差分と未ステージの差分が
- * 近接していると、git が退避分を作業ツリーから取り除く段（`apply --index -R`）で失敗し、
- * `Cannot remove worktree changes` で exit 1 になる。このとき stash は既に積まれている。
- * ここでは git の結果をそのまま例外にし、**取り直し（#2 / #28）は呼び出し側が失敗時にも行う**。
+ * **退避するものが無いと git は exit 0 のまま stash を作らない**（`No local changes to save`）。
+ * ここでは見分けず、押させないのは renderer（一覧が 0 件なら保存ボタンを止める）。
+ *
+ * 旧版の `--staged` は、ステージ後に同じ箇所を編集したファイルなどで
+ * `Cannot remove worktree changes` になり、stash だけ積まれて変更が残っていた
+ * （docs/02-git-command-map.md #27 の実測表 5 行目）。素の push ではその段が無い。
  *
  * メッセージは `--message=<msg>` の 1 引数で渡す（`-m <msg>` と違い、先頭が `-` でも
  * オプションとして解釈されない）。制御文字は core 側で弾いてある。
  */
-export async function pushStagedStash(ctx: GitContext, message: string): Promise<void> {
+export async function pushStash(ctx: GitContext, message: string): Promise<void> {
   await runWrite(
     ctx,
-    [...WRITE_PREFIX, 'stash', 'push', '--staged', `--message=${message}`],
-    ['stash', 'push', '--staged'],
+    [...WRITE_PREFIX, 'stash', 'push', '--include-untracked', `--message=${message}`],
+    ['stash', 'push', '--include-untracked'],
   );
 }
 
@@ -94,8 +96,8 @@ export async function dropStash(ctx: GitContext, index: number): Promise<void> {
  * **参照は生の oid で渡す**（`stash@{n}` は drop / pop のたびにずれるため）。
  * `git stash show` は stash の形をしたコミットなら oid でも受け付ける（実測）。
  *
- * `--include-untracked` を付けるのは、**外部で `-u` 付きに作られた stash** の
- * 未追跡ファイルまで一覧に出すため。このアプリが作る stash では結果は変わらない。
+ * `--include-untracked` を付けるのは、**`-u` 付きで作られた stash**（#27 もそう作る）の
+ * 未追跡ファイルまで一覧に出すため。
  *
  * 出力は `show --name-status -z`（#21）とまったく同じ形なので `parseNameStatus` を共有する。
  */
@@ -116,9 +118,8 @@ export interface StashDiffOptions extends DiffOptions {
   /**
    * 第 3 親（未追跡コミット）を相手に diff を取る。
    *
-   * 外部で `-u` 付きに作られた stash の「未追跡としてだけ入っているファイル」は
+   * `-u` 付きで作られた stash の「未追跡としてだけ入っているファイル」は
    * `<oid>^ <oid>` の diff に現れない（実測）。そのときだけ呼び出し側が真で打ち直す。
-   * **このアプリが作る stash（親 2 つ）では常に偽。**
    */
   readonly fromUntracked?: boolean;
 }

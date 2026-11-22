@@ -140,7 +140,7 @@ describe('Stash 解放モード: 選択と詳細', () => {
 });
 
 describe('Stash 保存モード: 保存', () => {
-  it('ステージ済みとメッセージが揃って初めて保存できる', async () => {
+  it('変更とメッセージが揃って初めて保存できる', async () => {
     const { app } = await boot((b) => {
       b.staged = [entry('a.txt', { staged: 'M' })];
     });
@@ -153,32 +153,40 @@ describe('Stash 保存モード: 保存', () => {
     expect(app.canSaveStash).toBe(false);
   });
 
-  it('ステージ済みが無ければ保存できない', async () => {
-    const { app } = await boot();
+  /*
+   * ステージの有無は関係ない（#27 は一覧のすべてを退避する）。
+   * 未ステージだけ・未追跡だけでも押せる。
+   */
+  it('ステージしていなくても、未ステージや未追跡があれば保存できる', async () => {
+    const { app } = await boot((b) => {
+      b.changes = [entry('b.txt', { worktree: 'M' }), entry('new.txt', { kind: 'untracked' })];
+    });
     app.stashMessage = '退避のメモ';
-    expect(app.canSaveStash).toBe(false);
+    expect(app.canSaveStash).toBe(true);
   });
 
-  it('古い git では保存だけを止める', async () => {
-    const { app } = await boot((b) => {
-      b.staged = [entry('a.txt', { staged: 'M' })];
-      b.supportsStagedStash = false;
-    });
-
+  /*
+   * 退避するものが無いと git は exit 0 のまま stash を作らない（#27 の実測表 2 行目）。
+   * 押させると「保存できた」ように見えて何も起きないので、ここで止める。
+   */
+  it('変更が 1 件も無ければ保存できない', async () => {
+    const { app } = await boot();
     app.stashMessage = '退避のメモ';
-    expect(app.canUseStagedStash).toBe(false);
     expect(app.canSaveStash).toBe(false);
   });
 
   it('保存すると一覧に増え、メッセージ欄が空になり、status を取り直す', async () => {
     const { app, bridge } = await boot((b) => {
       b.staged = [entry('a.txt', { staged: 'M' })];
+      b.changes = [entry('new.txt', { kind: 'untracked' })];
     });
     app.stashMessage = '退避のメモ';
 
     await app.saveStash();
 
     expect(bridge.countOf('stashSave')).toBe(1);
+    // ステージ済みも未ステージ・未追跡も、すべて一覧から消える
+    expect(app.summary?.counts.total).toBe(0);
     expect(app.stashes).toHaveLength(1);
     expect(app.stashes[0]?.message).toContain('退避のメモ');
     expect(app.stashMessage).toBe('');
@@ -188,28 +196,27 @@ describe('Stash 保存モード: 保存', () => {
   });
 
   /*
-   * docs/02-git-command-map.md #27 の実測表 5 行目。
-   * **失敗しても stash はできていることがある**ので、失敗の側でも取り直す。
-   * 取り直さないと「エラーが出たのに stash が増えている」ことが画面に出ない。
+   * 失敗の理由を問わず、失敗の側でも status と一覧を取り直す
+   * （画面を実際の状態へ合わせてから、利用者にエラーを読ませる）。
    */
-  it('失敗しても status と一覧を取り直す（stash だけができている場合があるため）', async () => {
+  it('失敗しても status と一覧を取り直す', async () => {
     const { app, bridge } = await boot((b) => {
       b.staged = [entry('a.txt', { staged: 'M' })];
       b.stashSaveError = {
         kind: 'git-failed',
-        message: 'ステージした変更を作業ツリーから取り除けませんでした。',
+        message: 'まだコミットが 1 つもないため実行できません。先にコミットしてください。',
       };
     });
-    app.stashMessage = '近接する変更';
+    app.stashMessage = '初回コミット前';
+    const summaries = bridge.countOf('statusGetSummary');
 
     await app.saveStash();
 
-    expect(app.error?.message).toContain('取り除けませんでした');
-    // 失敗の側でも #28 を打ち直しているので、増えた stash が画面に出る
+    expect(app.error?.message).toContain('コミットが 1 つもない');
     expect(bridge.countOf('stashList')).toBe(1);
-    expect(app.stashes).toHaveLength(1);
+    expect(bridge.countOf('statusGetSummary')).toBeGreaterThan(summaries);
     // メッセージは消さない（もう一度やり直せるように）
-    expect(app.stashMessage).toBe('近接する変更');
+    expect(app.stashMessage).toBe('初回コミット前');
   });
 });
 
@@ -313,5 +320,68 @@ describe('タブとの関係', () => {
     expect(app.stashesLoaded).toBe(true);
     expect(app.stashes).toHaveLength(1);
     expect(bridge.countOf('stashList')).toBe(2);
+  });
+});
+
+/*
+ * Stash 保存モードの一覧（決定 31 の 2026-11-01 追記）。1 つのファイルを上下 2 つの一覧に
+ * 跨がらせないため、1 パス 1 行の一覧（'all'）から選び、差分は HEAD → 作業ツリーの 1 本（combined）。
+ */
+describe('Stash 保存モード: 1 パス 1 行の一覧', () => {
+  /** ステージ済みかつ未ステージの変更もある a.txt（MM）と、未追跡の new.txt。 */
+  function mixed(b: FakeBridge): void {
+    b.settings = { ...b.settings, viewMode: 'stash' };
+    b.staged = [entry('a.txt', { staged: 'M', worktree: '.' })];
+    b.changes = [entry('a.txt', { worktree: 'M' }), entry('new.txt', { kind: 'untracked', worktree: '?' })];
+  }
+
+  it('ステージ済みかつ未ステージの変更もあるファイルは 1 行だけになる', async () => {
+    const { app } = await boot(mixed);
+    expect(app.all.entries.map((e) => e?.path)).toEqual(['a.txt', 'new.txt']);
+  });
+
+  it('一覧から選ぶと HEAD → 作業ツリーの diff を取る', async () => {
+    const { app, bridge } = await boot(mixed);
+    await app.select({ path: 'a.txt', side: 'combined' });
+    expect(bridge.lastArgsOf('diffGet')).toEqual(['s1', 'a.txt', 'combined']);
+  });
+
+  it('一覧の行はダブルクリックしてもステージ操作を呼ばない', async () => {
+    const { app, bridge } = await boot(mixed);
+    await app.toggleStage({ path: 'a.txt', side: 'combined' });
+    expect(bridge.countOf('stage')).toBe(0);
+    expect(bridge.countOf('unstage')).toBe(0);
+  });
+
+  /*
+   * モードを行き来しても同じファイルを選んだままにする。パスはそのままに、
+   * どの一覧の行かだけを付け替えて、その一覧の diff を取り直す。
+   */
+  it('差分モードとの行き来で、同じファイルの選択を保ったまま一覧の側を付け替える', async () => {
+    const { app, bridge } = await boot((b) => {
+      mixed(b);
+      b.settings = { ...b.settings, viewMode: 'diff' };
+    });
+    await app.select({ path: 'a.txt', side: 'staged' });
+
+    await app.setViewMode('stash');
+    expect(app.selected).toEqual({ path: 'a.txt', side: 'combined' });
+    expect(bridge.lastArgsOf('diffGet')).toEqual(['s1', 'a.txt', 'combined']);
+
+    // 戻るときは、未ステージの変更があれば「変更」の側へ置く
+    await app.setViewMode('diff');
+    expect(app.selected).toEqual({ path: 'a.txt', side: 'unstaged' });
+    expect(bridge.lastArgsOf('diffGet')).toEqual(['s1', 'a.txt', 'unstaged']);
+  });
+
+  it('ステージ済みだけのファイルは、差分モードへ戻るとステージ済みの側に置く', async () => {
+    const { app } = await boot((b) => {
+      b.settings = { ...b.settings, viewMode: 'stash' };
+      b.staged = [entry('only-staged.txt', { staged: 'M', worktree: '.' })];
+    });
+    await app.select({ path: 'only-staged.txt', side: 'combined' });
+
+    await app.setViewMode('diff');
+    expect(app.selected).toEqual({ path: 'only-staged.txt', side: 'staged' });
   });
 });

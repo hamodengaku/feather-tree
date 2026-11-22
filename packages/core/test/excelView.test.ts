@@ -223,9 +223,9 @@ describe('Excel の比較（決定 33）', () => {
     await write('b.txt', 'bb');
     const session = await open();
     const view = await session.getExcelComparison('a.xlsx');
-    await session.getDiff('a.xlsx', false);
+    await session.getDiff('a.xlsx', 'unstaged');
     expect(session.excelByToken(excelToken(view))).toBe(view);
-    await session.getDiff('b.txt', false);
+    await session.getDiff('b.txt', 'unstaged');
     expect(session.excelByToken(excelToken(view))).toBeNull();
   });
 

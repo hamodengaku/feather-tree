@@ -14,7 +14,17 @@ export interface DiffOptions {
 }
 
 /**
- * 対応表 #18 / #19: 1 ファイルの diff。
+ * 作業ツリーの diff を**どの 2 点の間で**取るか。
+ *
+ * - `unstaged`: index → 作業ツリー（#18）
+ * - `staged`: HEAD → index（#19）
+ * - `combined`: HEAD → 作業ツリー（#52）。ステージの有無を問わない 1 本の diff で、
+ *   Stash 保存モードのプレビュー（退避されるもの＝ HEAD からの差すべて）に使う
+ */
+export type DiffSide = 'unstaged' | 'staged' | 'combined';
+
+/**
+ * 対応表 #18 / #19 / #52: 1 ファイルの diff。
  *
  * 一覧表示のために全ファイルの diff を取ることは絶対にしない。
  * 選択された 1 件に対してのみ実行する（docs/01-architecture.md 4 章）。
@@ -22,7 +32,7 @@ export interface DiffOptions {
 export async function getFileDiff(
   ctx: GitContext,
   path: string,
-  staged: boolean,
+  side: DiffSide,
   options: DiffOptions = {},
 ): Promise<FileDiff | null> {
   const args = [
@@ -31,7 +41,9 @@ export async function getFileDiff(
     ...DIFF_EXTRA,
     `--unified=${options.contextLines ?? 3}`,
   ];
-  if (staged) args.push('--cached');
+  if (side === 'staged') args.push('--cached');
+  // `HEAD` は rev として 1 引数で渡す。コミットが 1 つも無いリポジトリでは git が失敗する
+  else if (side === 'combined') args.push('HEAD');
   args.push('--', path);
 
   const { exit, stdout } = await runGitText(

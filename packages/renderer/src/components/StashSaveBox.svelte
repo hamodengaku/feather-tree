@@ -2,30 +2,24 @@
   /*
    * Stash 保存モードの、作業ツリーペイン下端の箱（決定 31）。
    *
-   * 差分モードのコミット欄と**同じ場所・同じ形**に座る。入れ替わるのはここだけで、
-   * 上のファイル一覧も右の差分ペインもそのまま（同じ実体を使い続ける）。
-   * 「ステージしてから下の箱で確定する」という手順が 2 つのモードで揃うので、
-   * 覚え直すことが無い。
+   * 差分モードのコミット欄と**同じ場所・同じ形**に座る。上のファイル一覧と右の差分ペインは
+   * 同じ実体を使い続けるが、このモードでは**退避されるものを確かめるプレビュー**で、
+   * ステージ操作の口は出さない（決定 31。2026-11-01 改訂）。
    *
-   * **保存されるのはステージ済みだけ**（`git stash push --staged`）。これはコミットと
-   * まったく同じ選び方なので、文言でもそう言う——「全部どける」ピュアな stash を
-   * 期待した人が、未ステージの変更が残っているのを見て驚かないようにする。
+   * **保存されるのは一覧に出ているものすべて**（`git stash push --include-untracked`）。
+   * ステージの有無は関係なく、ignore されていない未追跡ファイルも入る。
    */
   import { app } from '../lib/appState.svelte.js';
 
-  const stagedCount = $derived(app.summary?.counts.staged ?? 0);
-  /** 退避しても残るもの。数えておくと「消えた」と誤解されにくい。 */
-  const remainingCount = $derived(app.changes.total);
+  /** 退避される件数。一覧（#2）に出ているもの＝ stash に入るもの。 */
+  const totalCount = $derived(app.summary?.counts.total ?? 0);
 
   /**
    * 保存できない理由。ボタンを灰色にするだけでは何が足りないか分からないので、
    * 1 行で出す（足りているときは null で、その行ごと出さない）。
    */
   const blockedReason = $derived.by(() => {
-    if (!app.canUseStagedStash) {
-      return 'この git では使えません（git 2.35 以降が必要です）。';
-    }
-    if (stagedCount === 0) return '退避したい変更をステージしてください。';
+    if (totalCount === 0) return '退避する変更がありません。';
     if (app.stashMessage.trim().length === 0) return 'メッセージを入力してください。';
     return null;
   });
@@ -37,19 +31,15 @@
     placeholder="stash のメッセージ（後で一覧から探す手がかりになります）"
     rows="4"
     spellcheck="false"
-    disabled={!app.canUseStagedStash}
   ></textarea>
 
   <p class="note">
-    ステージ済みの <strong>{stagedCount}</strong> 件だけを退避します（未追跡ファイルも、ステージしてあれば入ります）。
-    {#if remainingCount > 0}
-      未ステージの <strong>{remainingCount}</strong> 件は作業ツリーに残ります。
-    {/if}
+    上の <strong>{totalCount}</strong> 件をすべて退避します（ステージの有無は関係ありません。未追跡ファイルも入ります）。
   </p>
 
   <div class="actions">
     <span class="reason">{blockedReason ?? ''}</span>
-    <button disabled={!app.canSaveStash} onclick={() => void app.saveStash()}>stash に保存</button>
+    <button disabled={!app.canSaveStash} onclick={() => void app.saveStash()}>すべて stash に保存</button>
   </div>
 </section>
 

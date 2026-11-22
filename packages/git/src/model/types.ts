@@ -220,8 +220,8 @@ export interface StashEntry {
   /**
    * 親の oid（`%P`）。
    *
-   * **2 つ**なら HEAD と index コミット（このアプリが作る `--staged` の stash）。
-   * **3 つ**なら 3 番目が未追跡コミット（外部で `-u` 付きに作られたもの）で、
+   * **2 つ**なら HEAD と index コミット。
+   * **3 つ**なら 3 番目が未追跡コミット（`-u` 付き。未追跡が無くても 3 つになる。#27 は常にこれ）で、
    * そこにしか無いファイルは `<oid>^ <oid>` の diff に現れない（#46 の注記）。
    */
   readonly parents: readonly string[];

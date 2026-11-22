@@ -61,6 +61,7 @@ export const CHANNELS = {
   branchSwitch: 'branch:switch',
   branchCreate: 'branch:create',
   branchMerge: 'branch:merge',
+  branchDelete: 'branch:delete',
   // 試行中のマージの取り消し（対応表 #51。Unity モード・Excel 差分モードの「マージをキャンセル」）
   mergeAbort: 'merge:abort',
 
@@ -159,15 +160,6 @@ export interface EnvironmentDto {
    * null のときは鍵を登録しても何も注入されない（bare 名は渡さないため）。
    */
   readonly sshPath: string | null;
-  /**
-   * `git stash push --staged`（対応表 #27）が使えるか＝ **git 2.35 以降か**（決定 31）。
-   *
-   * アプリの最低要求は 2.25 のままなので、古い git でも他の機能は動く。
-   * 偽のときは Stash 保存モードの**保存だけ**を止め、理由を画面に出す。
-   * 判定を renderer へ渡すのは、押せないボタンを押させないため
-   * （main 側でも同じ判定で拒否するので、これは表示のためだけの値）。
-   */
-  readonly supportsStagedStash: boolean;
   /** 古い git などの警告。無ければ null。 */
   readonly warning: string | null;
 }
@@ -289,7 +281,14 @@ export type RefreshScope = 'status' | 'full';
 
 export type StatusCodeDto = '.' | 'M' | 'T' | 'A' | 'D' | 'R' | 'C' | 'U' | '?' | '!';
 export type EntryKindDto = 'ordinary' | 'renamed' | 'unmerged' | 'untracked' | 'ignored';
-export type StatusGroupDto = 'staged' | 'unstaged' | 'untracked' | 'unmerged' | 'changes';
+/** 'all' は変更のあるパスすべてを 1 回ずつ（Stash 保存モードの一覧。core の StatusGroup の注記）。 */
+export type StatusGroupDto = 'staged' | 'unstaged' | 'untracked' | 'unmerged' | 'changes' | 'all';
+
+/**
+ * 作業ツリーの diff を取る 2 点。unstaged = index → 作業ツリー（#18）、staged = HEAD → index（#19）、
+ * combined = HEAD → 作業ツリー（#52。ステージの有無を問わない 1 本。Stash 保存モードのプレビュー）。
+ */
+export type DiffSideDto = 'unstaged' | 'staged' | 'combined';
 
 export interface FileEntryDto {
   readonly kind: EntryKindDto;
@@ -522,8 +521,11 @@ export interface UnityNodeDto {
    * ヒエラルキーでは持ち込んだ PrefabInstance の下に並び、画面では「継承」の印を付ける。
    */
   readonly inherited: boolean;
-  /** MonoBehaviour の `m_Script` がまだスクリプト名に解決できていないか（行内の「スクリプト名を検索」の出し分け）。 */
-  readonly unresolvedScript: boolean;
+  /**
+   * 行内に「スクリプト名を検索」を出すか（2026-10-03）。`m_Script` の guid を持つ MonoBehaviour なら
+   * 名前の解決の有無によらず真。継承（stripped）・スクリプトの参照が欠けたものだけ偽。
+   */
+  readonly scriptSearchable: boolean;
   readonly mark: UnityNodeMarkDto;
   /**
    * 子孫のどこかに `same` 以外が居るか。
@@ -1000,13 +1002,6 @@ export interface StashEntryDto {
   readonly authoredAt: string;
   /** reflog の件名（`On main: 退避のメモ`）。 */
   readonly message: string;
-  /**
-   * **このアプリが作った stash か**（親が 2 つ＝ HEAD と index コミット）。
-   *
-   * 偽なら外部で `-u` 付きに作られたもので、未追跡としてだけ入っているファイルが
-   * ありうる（main はそれを 2 回目の diff で拾う）。画面では印を出すだけ。
-   */
-  readonly staged: boolean;
 }
 
 /**
@@ -1072,6 +1067,10 @@ export interface BranchCreateResultDto {
 }
 
 export interface BranchMergeResultDto {
+  readonly statusSeq: number;
+}
+
+export interface BranchDeleteResultDto {
   readonly statusSeq: number;
 }
 
@@ -1333,7 +1332,8 @@ export interface FeatherTreeBridge {
   ): Promise<Result<OperationResultDto>>;
   commit(id: string, req: CommitRequest, confirmed?: boolean): Promise<Result<CommitResultDto>>;
 
-  diffGet(id: string, path: string, staged: boolean): Promise<Result<FileDiffDto | null>>;
+  /** combined の diff は hunk 単位で操作できない（hunkStageable は常に false）。 */
+  diffGet(id: string, path: string, side: DiffSideDto): Promise<Result<FileDiffDto | null>>;
   /**
    * 未マージファイルのコンフリクトマーカーを読む。**git は 1 度も動かない**
    * （`git diff` は未マージに結合 diff を出すだけでマーカーの中身を返さないため、
@@ -1428,7 +1428,7 @@ export interface FeatherTreeBridge {
     confirmed?: boolean,
   ): Promise<Result<ExcelResolveResultDto>>;
   logGetPage(id: string, skip: number): Promise<Result<readonly CommitSummaryDto[]>>;
-  /** 対応表 #49: HEAD のメッセージ全文（amend の初期値）。コミットが無ければ null。 */
+  /** 対応表 #50: HEAD のメッセージ全文（amend の初期値）。コミットが無ければ null。 */
   logHeadMessage(id: string): Promise<Result<string | null>>;
   /** 対応表 #21。マージコミットでは空配列（`git show` の既定）。 */
   commitGetFiles(id: string, oid: string): Promise<Result<readonly CommitFileChangeDto[]>>;
@@ -1446,10 +1446,9 @@ export interface FeatherTreeBridge {
    */
   stashList(id: string): Promise<Result<readonly StashEntryDto[]>>;
   /**
-   * 対応表 #27: **ステージした差分だけ**を stash に退避する（決定 31）。
+   * 対応表 #27: 追跡済みの変更と未追跡ファイルを**すべて** stash に退避する（決定 31）。
    *
-   * 失敗しても stash だけができていることがあるので（`Cannot remove worktree changes`）、
-   * renderer は**失敗時も status と一覧を取り直す**。
+   * 失敗の理由を問わず、renderer は**失敗時も status と一覧を取り直す**。
    */
   stashSave(id: string, message: string): Promise<Result<StashResultDto>>;
   /**
@@ -1472,6 +1471,12 @@ export interface FeatherTreeBridge {
   branchSwitch(id: string, branchName: string): Promise<Result<BranchSwitchResultDto>>;
   branchCreate(id: string, req: BranchCreateRequest): Promise<Result<BranchCreateResultDto>>;
   branchMerge(id: string, branchName: string, confirmed?: boolean): Promise<Result<BranchMergeResultDto>>;
+  /**
+   * 対応表 #16: ローカルブランチの削除（リモートには触れない）。
+   * マージ済みなら確認なしで `-d`。未マージなら 'needs-confirmation'（delete-unmerged-branch）で断り、
+   * confirmed で呼び直すと `-D`。現在のブランチは消せない。
+   */
+  branchDelete(id: string, branchName: string, confirmed?: boolean): Promise<Result<BranchDeleteResultDto>>;
   /**
    * 対応表 #51: 試行中のマージを取り消す（`merge --abort`。Unity モード・Excel 差分モードの「マージをキャンセル」）。
    * 確認が要る（abort-merge）。作業ツリーと index がマージ前に戻るので status を取り直して返す。

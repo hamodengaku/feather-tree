@@ -1,5 +1,6 @@
 import type {
   BranchCreateRequest,
+  DiffSideDto,
   FileDiffDto,
   HunkStageRequest,
   BranchDto,
@@ -132,7 +133,6 @@ export function stash(index: number, over: Partial<StashEntryDto> = {}): StashEn
     shortOid: oid.slice(0, 7),
     authoredAt: '2026-09-20T12:00:00+09:00',
     message: `On main: 退避 ${String(index)}`,
-    staged: true,
     ...over,
   };
 }
@@ -305,10 +305,8 @@ export class FakeBridge {
 
   stashes: StashEntryDto[] = [];
   stashFiles: CommitFileChangeDto[] = [];
-  /** stashSave をエラーにする（`Cannot remove worktree changes` の再現）。 */
+  /** stashSave をエラーにする。 */
   stashSaveError: FtErrorDto | null = null;
-  /** 環境が報告する「`stash push --staged` が使えるか」。 */
-  supportsStagedStash = true;
   /**
    * main が保持している設定。settingsUpdate で書き換わり、次の settingsGet に反映される（実物と同じ）。
    * logPageSize のような「取得の振る舞いを変える設定」をテストから差し替えられるように可変にしてある。
@@ -672,6 +670,20 @@ export class FakeBridge {
     this.calls.push({ name, args });
   }
 
+  /**
+   * status の 'all' グループ（1 パス 1 行）。実物と同じく、ステージ済みと変更の両方にある
+   * パスは 1 行にまとめ、ステージ側の状態に作業ツリー側の状態を重ねる。
+   */
+  #allEntries(): FileEntryDto[] {
+    const byPath = new Map<string, FileEntryDto>();
+    for (const e of this.staged) byPath.set(e.path, e);
+    for (const e of this.changes) {
+      const staged = byPath.get(e.path);
+      byPath.set(e.path, staged === undefined ? e : { ...staged, worktree: e.worktree });
+    }
+    return [...byPath.values()];
+  }
+
   counts() {
     return {
       staged: this.staged.length,
@@ -734,7 +746,6 @@ export class FakeBridge {
             gitSource: 'path' as const,
             gitVersion: 'git version 2.40.0',
             sshPath: this.sshPath,
-            supportsStagedStash: this.supportsStagedStash,
             warning: null,
           }),
         );
@@ -870,7 +881,8 @@ export class FakeBridge {
         // 「要求中に次の要求が来たら捨てる」の検証に要る
         await this.#gate('statusGetPage');
         if (this.statusPageError !== null) return { ok: false as const, error: this.statusPageError };
-        const source = req.filter?.group === 'staged' ? this.staged : this.changes;
+        const group = req.filter?.group;
+        const source = group === 'staged' ? this.staged : group === 'all' ? this.#allEntries() : this.changes;
         return ok({
           seq: this.seq,
           offset: req.offset,
@@ -909,8 +921,8 @@ export class FakeBridge {
           this.guard('commit', 'amend-pushed-commit', confirmed, { oid: 'newoid', statusSeq: this.seq }),
         );
       },
-      diffGet: (id: string, path: string, staged: boolean) => {
-        this.record('diffGet', id, path, staged);
+      diffGet: (id: string, path: string, side: DiffSideDto) => {
+        this.record('diffGet', id, path, side);
         const diff: FileDiffDto = this.diffFor(path);
         return this.diffDelayMs === 0
           ? Promise.resolve(ok(diff))
@@ -1069,15 +1081,6 @@ export class FakeBridge {
       stashSave: (id: string, message: string) => {
         this.record('stashSave', id, message);
         if (this.stashSaveError !== null) {
-          /*
-           * 実物と同じく、**失敗しても stash は積まれていることがある**
-           * （対応表 #27 の実測表）。失敗の側でも一覧が増えるようにしておかないと、
-           * 「失敗時に取り直す」実装が正しいかを検証できない。
-           */
-          this.stashes = [
-            stash(0, { message: `On main: ${message}` }),
-            ...this.stashes.map((s) => ({ ...s, index: s.index + 1, ref: `stash@{${String(s.index + 1)}}` })),
-          ];
           return Promise.resolve({ ok: false as const, error: this.stashSaveError });
         }
         this.seq += 1;
@@ -1085,7 +1088,9 @@ export class FakeBridge {
           stash(0, { message: `On main: ${message}` }),
           ...this.stashes.map((s) => ({ ...s, index: s.index + 1, ref: `stash@{${String(s.index + 1)}}` })),
         ];
+        // 実物と同じく、ステージの有無を問わず一覧のすべてが退避される（#27）
         this.staged = [];
+        this.changes = [];
         return Promise.resolve(ok({ statusSeq: this.seq, stashes: this.stashes }));
       },
       stashApply: (id: string, req: StashApplyRequest) => {

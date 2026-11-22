@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { FileEntryDto } from '@feathertree/ipc';
+  import type { DiffSideDto, FileEntryDto } from '@feathertree/ipc';
   import { app } from '../lib/appState.svelte.js';
   import VirtualFileList from '../components/VirtualFileList.svelte';
   import FileContextMenu from '../components/FileContextMenu.svelte';
@@ -9,13 +9,27 @@
 
   /**
    * このペインは**差分モードと Stash 保存モードで共用**する（決定 31）。
-   * 替わるのは下端の箱だけで、ファイル一覧もステージ操作も同じものを使う
-   * （モードで分岐して別のペインを描くと、切り替えるたびに選択とスクロールが飛ぶ）。
+   * ファイル一覧は同じものを使う（モードで分岐して別のペインを描くと、切り替えるたびに
+   * 選択とスクロールが飛ぶ）。
+   *
+   * Stash 保存モードでは一覧が**退避されるものを確かめる読み取り専用のプレビュー**になり、
+   * ステージ／アンステージ／破棄の口（見出しのボタン・ダブルクリック・右クリックの該当項目）を
+   * 出さない（2026-11-01 改訂）。保存は一覧のすべてを退避するので、ステージしても結果は変わらず、
+   * 展開すると未ステージで戻る——押せる口を残すと「ステージ状態も保存される」と読まれる。
+   *
+   * さらに**1 つのファイルを 2 つの一覧に跨がらせない**。ステージ済みかつ未ステージの変更もある
+   * ファイル（`MM`）が上下に出ると「別々のものが退避される」と誤認させるので、このモードでは
+   * 上段（ステージ済み）を空にしてグレーにし、下段に 1 パス 1 行の一覧（`all`）を出す。
+   * 選んだ行の差分も HEAD → 作業ツリーの 1 本（`combined`。#52）になる。
    */
   const stashMode = $derived(app.viewMode === 'stash');
 
   const stagedCount = $derived(app.summary?.counts.staged ?? 0);
-  const changesTotal = $derived(app.changes.total);
+  /** 下段に出す一覧。Stash 保存モードでは 1 パス 1 行（'all'）。 */
+  const lower = $derived(stashMode ? app.all : app.changes);
+  const lowerGroup = $derived(stashMode ? ('all' as const) : ('changes' as const));
+  const lowerSide = $derived<DiffSideDto>(stashMode ? 'combined' : 'unstaged');
+  const lowerTotal = $derived(lower.total);
 
   let liveStagedHeight = $state<number | null>(null);
   const stagedHeight = $derived(liveStagedHeight ?? app.settings?.stagedHeight ?? 180);
@@ -30,8 +44,8 @@
   const maxStagedHeight = $derived(Math.max(80, groupsHeight - 40));
 
   let stagedSelection = $state<SelectionState>(EMPTY_SELECTION);
-  let changesSelection = $state<SelectionState>(EMPTY_SELECTION);
-  let contextMenu = $state<{ x: number; y: number; staged: boolean; entry: FileEntryDto } | null>(null);
+  let lowerSelection = $state<SelectionState>(EMPTY_SELECTION);
+  let contextMenu = $state<{ x: number; y: number; side: DiffSideDto; entry: FileEntryDto } | null>(null);
 
   // 一覧の内容が変わったら、消えたパスを指している複数選択を残さないようにリセットする。
   $effect(() => {
@@ -39,22 +53,25 @@
     stagedSelection = EMPTY_SELECTION;
   });
   $effect(() => {
-    void app.changes.total;
-    changesSelection = EMPTY_SELECTION;
+    // 下段の一覧そのものが入れ替わった（モードを切り替えた）ときも同じ
+    void lowerGroup;
+    void lower.total;
+    lowerSelection = EMPTY_SELECTION;
   });
 
-  function handleSelect(entry: FileEntryDto, event: MouseEvent | KeyboardEvent, index: number, staged: boolean): void {
+  function handleSelect(entry: FileEntryDto, event: MouseEvent | KeyboardEvent, index: number, side: DiffSideDto): void {
     const click = {
       index,
       path: entry.path,
       ctrlKey: event.ctrlKey || event.metaKey,
       shiftKey: event.shiftKey,
     };
-    const entries = staged ? app.staged.entries : app.changes.entries;
-    const next = nextSelection(staged ? stagedSelection : changesSelection, click, entries);
-    if (staged) stagedSelection = next;
-    else changesSelection = next;
-    if (!click.ctrlKey && !click.shiftKey) void app.select({ path: entry.path, staged });
+    const upper = side === 'staged';
+    const entries = upper ? app.staged.entries : lower.entries;
+    const next = nextSelection(upper ? stagedSelection : lowerSelection, click, entries);
+    if (upper) stagedSelection = next;
+    else lowerSelection = next;
+    if (!click.ctrlKey && !click.shiftKey) void app.select({ path: entry.path, side });
   }
 
   /**
@@ -65,47 +82,54 @@
     return entry.worktree !== 'D' && entry.staged !== 'D';
   }
 
-  function handleContextMenu(entry: FileEntryDto, event: MouseEvent, index: number, staged: boolean): void {
-    const current = staged ? stagedSelection : changesSelection;
+  function handleContextMenu(entry: FileEntryDto, event: MouseEvent, index: number, side: DiffSideDto): void {
+    const upper = side === 'staged';
+    const current = upper ? stagedSelection : lowerSelection;
     if (!current.selected.has(entry.path)) {
       const replaced: SelectionState = { selected: new Set([entry.path]), anchorIndex: index };
-      if (staged) stagedSelection = replaced;
-      else changesSelection = replaced;
+      if (upper) stagedSelection = replaced;
+      else lowerSelection = replaced;
     }
-    contextMenu = { x: event.clientX, y: event.clientY, staged, entry };
+    contextMenu = { x: event.clientX, y: event.clientY, side, entry };
   }
 </script>
 
 <div class="pane">
   <div class="groups" style:grid-template-rows="{stagedHeight}px 6px 1fr" bind:clientHeight={groupsHeight}>
-    <section class="group">
+    <!--
+      セーブモードでは上段を**空にしてグレーにする**（枠は残す。分割の高さを保ち、
+      モードを行き来しても下段の位置が跳ねないようにするため）。中身を出すと、
+      下段の 1 パス 1 行の一覧と同じファイルが上下に跨がって見える。
+    -->
+    <section class="group" class:inactive={stashMode}>
       <header>
-        <!--
-          セーブモードでは見出しを変えて色を替える（決定 31）。
-          同じ一覧が「コミットの材料」ではなく「退避の材料」であることを、
-          下端の箱まで視線を落とさなくても分かるようにするため。
-        -->
-        <h2 class:stash={stashMode}>
-          {stashMode ? 'Stash ステージ済み' : 'ステージ済み'}
-          <span class="count">{stagedCount}</span>
+        <h2>
+          ステージ済み
+          {#if !stashMode}<span class="count">{stagedCount}</span>{/if}
         </h2>
-        <div class="actions">
-          <button disabled={app.busy || stagedCount === 0} onclick={() => void app.unstage({ kind: 'filtered', filter: { group: 'staged' } })}>
-            すべて戻す
-          </button>
-        </div>
+        {#if !stashMode}
+          <div class="actions">
+            <button disabled={app.busy || stagedCount === 0} onclick={() => void app.unstage({ kind: 'filtered', filter: { group: 'staged' } })}>
+              すべて戻す
+            </button>
+          </div>
+        {/if}
       </header>
-      <VirtualFileList
-        group="staged"
-        entries={app.staged.entries}
-        total={app.staged.total}
-        selectedPath={app.selected?.staged === true ? app.selected.path : null}
-        multiSelectedPaths={stagedSelection.selected}
-        onselect={(entry, event, index) => handleSelect(entry, event, index, true)}
-        ondblclick={(entry) => void app.toggleStage({ path: entry.path, staged: true })}
-        oncontextmenu={(entry, event, index) => handleContextMenu(entry, event, index, true)}
-        onneedpage={(offset) => void app.loadMore('staged', offset)}
-      />
+      {#if stashMode}
+        <div class="inactive-body"></div>
+      {:else}
+        <VirtualFileList
+          group="staged"
+          entries={app.staged.entries}
+          total={app.staged.total}
+          selectedPath={app.selected?.side === 'staged' ? app.selected.path : null}
+          multiSelectedPaths={stagedSelection.selected}
+          onselect={(entry, event, index) => handleSelect(entry, event, index, 'staged')}
+          ondblclick={(entry) => void app.toggleStage({ path: entry.path, side: 'staged' })}
+          oncontextmenu={(entry, event, index) => handleContextMenu(entry, event, index, 'staged')}
+          onneedpage={(offset) => void app.loadMore('staged', offset)}
+        />
+      {/if}
     </section>
 
     <PaneSplitter
@@ -119,24 +143,30 @@
 
     <section class="group">
       <header>
-        <h2>変更 <span class="count">{changesTotal}</span></h2>
-        <div class="actions">
-          <button
-            disabled={app.busy || changesTotal === 0}
-            onclick={() => void app.stage({ kind: 'filtered', filter: { group: 'changes' } })}
-          >
-            すべてステージ
-          </button>
-          <!--
-            破壊的な 2 つはセーブモードでは出さない（決定 31）。
-            退避する側を選んでいる最中に、**退避されない側を不可逆に消す口**を
-            すぐ隣へ並べない（どちらも git には残らない操作）。
-            必要なら差分モードへ戻れば同じ一覧・同じ選択のまま押せる。
-          -->
-          {#if !stashMode}
+        <!--
+          セーブモードでは見出しを変えて色を替える（決定 31）。
+          同じ場所の一覧が「コミットの材料」ではなく「退避されるもの」であることを、
+          下端の箱まで視線を落とさなくても分かるようにするため。
+        -->
+        <h2 class:stash={stashMode}>
+          {stashMode ? '退避される変更' : '変更'} <span class="count">{lowerTotal}</span>
+        </h2>
+        <!--
+          ステージの口も破壊的な 2 つも、セーブモードでは出さない（決定 31）。
+          破壊的な 2 つは git に残らない操作で、退避の直前に並べる口ではない。
+          必要なら差分モードへ戻れば同じ一覧・同じ選択のまま押せる。
+        -->
+        {#if !stashMode}
+          <div class="actions">
+            <button
+              disabled={app.busy || lowerTotal === 0}
+              onclick={() => void app.stage({ kind: 'filtered', filter: { group: 'changes' } })}
+            >
+              すべてステージ
+            </button>
             <button
               class="danger"
-              disabled={app.busy || changesTotal === 0}
+              disabled={app.busy || lowerTotal === 0}
               title="作業ツリーの変更だけを捨てます。ステージ済みの内容は残ります。"
               onclick={() => void app.discard({ kind: 'filtered', filter: { group: 'unstaged' } })}
             >
@@ -149,20 +179,23 @@
             >
               未追跡をすべて削除
             </button>
-          {/if}
-        </div>
+          </div>
+        {/if}
       </header>
-      <VirtualFileList
-        group="changes"
-        entries={app.changes.entries}
-        total={app.changes.total}
-        selectedPath={app.selected?.staged === false ? app.selected.path : null}
-        multiSelectedPaths={changesSelection.selected}
-        onselect={(entry, event, index) => handleSelect(entry, event, index, false)}
-        ondblclick={(entry) => void app.toggleStage({ path: entry.path, staged: false })}
-        oncontextmenu={(entry, event, index) => handleContextMenu(entry, event, index, false)}
-        onneedpage={(offset) => void app.loadMore('changes', offset)}
-      />
+      <!-- 一覧が入れ替わるのでスクロール位置も持ち越さない（key で作り直す） -->
+      {#key lowerGroup}
+        <VirtualFileList
+          group={lowerGroup}
+          entries={lower.entries}
+          total={lower.total}
+          selectedPath={app.selected?.side === lowerSide ? app.selected.path : null}
+          multiSelectedPaths={lowerSelection.selected}
+          onselect={(entry, event, index) => handleSelect(entry, event, index, lowerSide)}
+          ondblclick={(entry) => void app.toggleStage({ path: entry.path, side: lowerSide })}
+          oncontextmenu={(entry, event, index) => handleContextMenu(entry, event, index, lowerSide)}
+          onneedpage={(offset) => void app.loadMore(lowerGroup, offset)}
+        />
+      {/key}
     </section>
   </div>
 
@@ -219,7 +252,10 @@
     y={menu.y}
     onclose={() => (contextMenu = null)}
     actions={[
-      ...(menu.staged
+      // ステージ・破棄の項目はセーブモードの一覧（combined）では出さない（プレビューに徹する。決定 31）
+      ...(menu.side === 'combined'
+        ? []
+        : menu.side === 'staged'
         ? [
             {
               label: 'アンステージ',
@@ -229,12 +265,12 @@
         : [
             {
               label: 'ステージ',
-              onclick: () => void app.stage({ kind: 'paths', paths: [...changesSelection.selected] }),
+              onclick: () => void app.stage({ kind: 'paths', paths: [...lowerSelection.selected] }),
             },
             {
               label: '未ステージの変更を破棄',
               danger: true,
-              onclick: () => void app.discard({ kind: 'paths', paths: [...changesSelection.selected] }),
+              onclick: () => void app.discard({ kind: 'paths', paths: [...lowerSelection.selected] }),
             },
           ]),
       // 開く系は選択ではなく、右クリックした 1 件が対象
@@ -311,6 +347,23 @@
     /* ペインを狭めたとき、操作ボタンより先に見出しから縮ませる。 */
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /*
+   * Stash 保存モードの上段（ステージ済み）。枠だけ残して中身を空にし、使わないことを色で示す。
+   * 操作の口は出していないが、念のためポインタも受けない。
+   */
+  .group.inactive {
+    pointer-events: none;
+  }
+
+  .group.inactive h2 {
+    color: var(--app-text-muted);
+  }
+
+  .inactive-body {
+    flex: 1 1 auto;
+    background: var(--app-bg-surface);
   }
 
   /*

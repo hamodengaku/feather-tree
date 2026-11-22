@@ -386,7 +386,7 @@ describe('RepositorySession / SessionManager', () => {
     const session = await manager.open(dir);
     const before = commandLog.recent(50).filter((e) => e.args[0] === 'diff').length;
 
-    const diff = await session.getDiff('new.txt', false);
+    const diff = await session.getDiff('new.txt', 'unstaged');
     expect(diff?.hunks[0]?.lines).toHaveLength(1);
 
     const after = commandLog.recent(50).filter((e) => e.args[0] === 'diff').length;
@@ -442,7 +442,7 @@ describe('RepositorySession / SessionManager', () => {
     const session = await manager.open(dir);
     expect(session.getStatusPage(0, 10).entries.map((e) => e.path)).toEqual(['sub/a.txt']);
 
-    const diff = await session.getDiff('sub/a.txt', false);
+    const diff = await session.getDiff('sub/a.txt', 'unstaged');
     expect(diff?.hunks).toHaveLength(1);
   });
 

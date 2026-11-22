@@ -10,7 +10,6 @@ import {
   SessionManager,
   SessionOperations,
   StaleStashError,
-  supportsStagedStash,
   validateStashMessage,
 } from '../src/index.js';
 
@@ -71,12 +70,15 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     return { session, ops: new SessionOperations(session) };
   }
 
-  it('ステージしたものだけが退避され、結果に取り直した一覧が載る', async () => {
+  it('ステージの有無を問わず変更と未追跡がすべて退避され、結果に取り直した一覧が載る', async () => {
     const { session, ops } = await open();
 
     await write('a.txt', ['1', 'STAGED', '3', '4', '5', '6', '7', '8'].join(LF) + LF);
-    await write('b.txt', 'b の未ステージ変更' + LF);
     await git(dir, ['add', 'a.txt']);
+    // ステージ後に隣の行を編集（--staged だった頃は Cannot remove worktree changes になった形）
+    await write('a.txt', ['1', 'STAGED', 'NEAR', '4', '5', '6', '7', '8'].join(LF) + LF);
+    await write('b.txt', 'b の未ステージ変更' + LF);
+    await write('loose.txt', '未追跡' + LF);
     await session.refreshStatus();
 
     const before = session.statusSeq;
@@ -87,33 +89,28 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     // status は必ず取り直す（対応表の例外「#27 → #2 → #28」）
     expect(outcome.statusSeq).toBeGreaterThan(before);
 
-    // ステージ分だけが作業ツリーから消え、未ステージ分は残る
+    // すべて作業ツリーから消える
+    expect(session.getStatusSummary().counts.total).toBe(0);
     expect(await readFile(join(dir, 'a.txt'), 'utf8')).not.toContain('STAGED');
-    expect(await readFile(join(dir, 'b.txt'), 'utf8')).toContain('未ステージ変更');
+    expect(await readFile(join(dir, 'b.txt'), 'utf8')).toBe('b' + LF);
+    expect(existsSync(join(dir, 'loose.txt'))).toBe(false);
   });
 
   /*
-   * docs/02-git-command-map.md #27 の実測表 5 行目。
-   * **失敗しても status を取り直す**のが要で、取り直さないと
-   * 「エラーが出たのに stash が増えている」状態が画面に出ない。
+   * **失敗しても status を取り直す**（失敗の理由を問わず、画面を実際の状態へ合わせる）。
+   * コミットが 1 つも無いリポジトリは #27 の実測表 8 行目の形で必ず失敗する。
    */
-  it('失敗しても status は取り直す（stash だけができている場合があるため）', async () => {
-    const { session, ops } = await open();
-
-    await write('near.txt', ['x', 'y', 'z'].join(LF) + LF);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'near']);
-    await write('near.txt', ['x', 'Y', 'z'].join(LF) + LF);
-    await git(dir, ['add', 'near.txt']);
-    await write('near.txt', ['x', 'Y', 'Z'].join(LF) + LF);
-    await session.refreshStatus();
+  it('失敗しても status は取り直す', async () => {
+    await write('a.txt', 'まだコミットしていない' + LF);
+    await git(dir, ['add', 'a.txt']);
+    const session = await manager.open(dir);
+    const ops = new SessionOperations(session);
 
     const before = session.statusSeq;
-    await expect(ops.saveStash('近接する変更')).rejects.toThrow();
+    await expect(ops.saveStash('初回コミット前')).rejects.toThrow();
 
     expect(session.statusSeq).toBeGreaterThan(before);
-    // git 側では stash が積まれている
-    expect(await session.listStashes()).toHaveLength(1);
+    expect(existsSync(join(dir, 'a.txt'))).toBe(true);
   });
 
   it('展開すると作業ツリーへ戻り、pop なら一覧から消える', async () => {
@@ -326,25 +323,5 @@ describe('stash メッセージの検証 (policy/stashMessage.ts)', () => {
    */
   it('先頭が - でも通す', () => {
     expect(validateStashMessage('-x で始まるメモ')).toEqual({ ok: true, value: '-x で始まるメモ' });
-  });
-});
-
-describe('supportsStagedStash (対応表 #27 / 決定 31)', () => {
-  const v = (major: number, minor: number) => ({ raw: '', major, minor, patch: 0 });
-
-  it('2.35 以降なら使える', () => {
-    expect(supportsStagedStash(v(2, 35))).toBe(true);
-    expect(supportsStagedStash(v(2, 40))).toBe(true);
-    expect(supportsStagedStash(v(3, 0))).toBe(true);
-  });
-
-  it('最低要求（2.25）では使えない——保存だけを止める', () => {
-    expect(supportsStagedStash(v(2, 25))).toBe(false);
-    expect(supportsStagedStash(v(2, 34))).toBe(false);
-    expect(supportsStagedStash(v(1, 99))).toBe(false);
-  });
-
-  it('バージョンが分からなければ使えない扱い', () => {
-    expect(supportsStagedStash(null)).toBe(false);
   });
 });

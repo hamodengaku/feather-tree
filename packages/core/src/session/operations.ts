@@ -12,7 +12,7 @@ import {
   mergeBranch as gitMergeBranch,
   pullCurrent,
   pushBranch,
-  pushStagedStash,
+  pushStash,
   removeUntracked,
   resolveConflictBlock,
   stagePaths,
@@ -561,13 +561,12 @@ export class SessionOperations {
   /* ---------------------------------------------------------------- stash（決定 31） */
 
   /**
-   * 対応表 #27: **ステージした差分だけ**を stash に退避する。確認不要
-   * （退避した内容は stash に残るので不可逆ではない）。
+   * 対応表 #27: 追跡済みの変更と未追跡ファイルを**すべて** stash に退避する（決定 31。
+   * 2026-11-01 改訂）。確認不要（退避した内容は stash に残るので不可逆ではない）。
    *
-   * **失敗しても #2 を打ち直す。** ステージした差分と未ステージの差分が近接していると、
-   * git は stash を積んだ後に「退避分を作業ツリーから取り除く」段で失敗する
-   * （`Cannot remove worktree changes`、exit 1）。このとき stash だけができているので、
-   * 取り直さないと画面が嘘になる（docs/02-git-command-map.md #27 の実測表 5 行目）。
+   * **失敗しても #2 を打ち直す。** 失敗の理由を確かめる前に、画面を実際の状態へ合わせておく
+   * （`--staged` だった頃は stash だけが積まれる失敗があった。docs/02-git-command-map.md
+   * #27 の実測表 5 行目）。
    *
    * 失敗時の #28 は呼び出し側が打つ——例外で返る経路に一覧を載せられないため。
    *
@@ -576,8 +575,8 @@ export class SessionOperations {
    */
   async saveStash(message: string, signal?: AbortSignal): Promise<StashOutcome> {
     try {
-      await this.#session.track(['stash', 'push', '--staged'], () =>
-        pushStagedStash(this.#session.context(signal), message),
+      await this.#session.track(['stash', 'push', '--include-untracked'], () =>
+        pushStash(this.#session.context(signal), message),
       );
     } catch (err) {
       // 取り直しの失敗で本来の理由を隠さない（利用者が読むべきなのは git の言い分）
@@ -627,7 +626,7 @@ export class SessionOperations {
    * 素の `stash pop` / `apply` は、変更（`M`）と削除（`D`）は未ステージで戻すが、
    * **新規ファイル（`A`）だけはステージ済みで戻す**（index に載せないと「新規ファイルがある」ことを
    * 表現できないという git の都合。実測は docs/02-git-command-map.md の表）。
-   * そのままだと「セーブモードでステージしたものが、解放すると一部だけステージ済みで返る」
+   * そのままだと「退避したものが、解放すると新規ファイルだけステージ済みで返る」
    * という食い違いになるので、#6 を 1 回だけ打って揃える。
    *
    * **全ステージ済みを対象にしてはいけない。** 展開の前から利用者が自分でステージしていた分は

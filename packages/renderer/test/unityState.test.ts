@@ -57,7 +57,7 @@ function detail(over: Partial<UnityNodeDetailDto> = {}): UnityNodeDetailDto {
 describe('モードに入るまで git を動かさない', () => {
   it('差分モードでファイルを選んでも unityGetView は呼ばれない', async () => {
     const { app, bridge } = await boot();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     expect(bridge.calls.some((c) => c.name === 'unityGetView')).toBe(false);
     expect(bridge.calls.some((c) => c.name === 'diffGet')).toBe(true);
   });
@@ -69,7 +69,7 @@ describe('モードに入るまで git を動かさない', () => {
     await app.enterUnityMode();
     bridge.calls.length = 0;
 
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     expect(bridge.calls.some((c) => c.name === 'unityGetView')).toBe(true);
     expect(bridge.calls.some((c) => c.name === 'diffGet')).toBe(false);
   });
@@ -82,9 +82,9 @@ describe('モードに入るまで git を動かさない', () => {
     const { app, bridge } = await boot((b) => {
       b.unityNodeDetails.set('101', detail());
     });
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Other.prefab', staged: false });
+    await app.select({ path: 'Assets/Other.prefab', side: 'unstaged' });
 
     await app.setViewMode('diff');
     // 差分ペインが見えた瞬間の判定: 出ている diff は Player のもの＝選択と食い違っている
@@ -105,7 +105,7 @@ describe('モードに入るまで git を動かさない', () => {
     const { app, bridge } = await boot((b) => {
       b.unityNodeDetails.set('101', detail());
     });
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     await app.enterUnityMode();
     await app.setViewMode('diff');
     bridge.calls.length = 0;
@@ -139,7 +139,7 @@ describe('ビューと表の取得', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
 
     // FakeBridge の既定は Player(changed) → Transform(changed)
     expect(app.unitySelectedNode).toBe('100');
@@ -152,7 +152,7 @@ describe('ビューと表の取得', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     // 自動で選ばれたのは GameObject（Player）なので、何も開かない
     expect(app.unityComponentsShown.size).toBe(0);
 
@@ -169,7 +169,7 @@ describe('ビューと表の取得', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     const before = bridge.calls.filter((c) => c.name === 'unityGetNode').length;
 
     app.toggleUnityComponents('100');
@@ -184,7 +184,7 @@ describe('ビューと表の取得', () => {
       b.unityHierarchy = b.unityHierarchy.map((n) => (n.id === '100' ? { ...n, mark: 'same' as const } : n));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
 
     expect(app.unitySelectedNode).toBe('101');
     expect([...app.unityComponentsShown]).toEqual(['100']);
@@ -193,7 +193,7 @@ describe('ビューと表の取得', () => {
   it('変更のある節までの経路が開いた状態で始まる（要件 7）', async () => {
     const { app } = await boot();
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     // Player は hasChangedDescendant なので開く。Transform は子が無いので開かない
     expect([...app.unityExpanded]).toEqual(['100']);
   });
@@ -201,10 +201,10 @@ describe('ビューと表の取得', () => {
   it('同じファイルを選び直しても取り直さない（ちらつかせない）', async () => {
     const { app, bridge } = await boot();
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     const before = bridge.calls.filter((c) => c.name === 'unityGetView').length;
 
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     expect(bridge.calls.filter((c) => c.name === 'unityGetView')).toHaveLength(before);
   });
 
@@ -213,7 +213,7 @@ describe('ビューと表の取得', () => {
       b.unityNodeDetails.set('101', detail());
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     bridge.calls.length = 0;
 
     await app.selectUnityNode('101');
@@ -225,7 +225,7 @@ describe('ビューと表の取得', () => {
   it('展開の切り替えは IPC を増やさない', async () => {
     const { app, bridge } = await boot();
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     const before = bridge.calls.length;
 
     app.toggleUnityNode('100');
@@ -244,8 +244,8 @@ describe('読み込み中の破棄（要件 12）', () => {
     await app.enterUnityMode();
 
     // 1 件目は待たずに 2 件目を選ぶ
-    const first = app.select({ path: 'Assets/Player.prefab', staged: false });
-    const second = app.select({ path: 'Assets/Other.prefab', staged: false });
+    const first = app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
+    const second = app.select({ path: 'Assets/Other.prefab', side: 'unstaged' });
     await Promise.all([first, second]);
 
     // 後から来た 1 件目の応答で上書きされていない
@@ -258,19 +258,19 @@ describe('読み込み中の破棄（要件 12）', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     expect(app.unityNode).not.toBeNull();
 
     // 次のファイルには表が無い状態にしておく
     bridge.unityNodeDetails.clear();
-    await app.loadUnity({ path: 'Assets/Other.prefab', staged: false });
+    await app.loadUnity({ path: 'Assets/Other.prefab', side: 'unstaged' });
     expect(app.unityNode).toBeNull();
   });
 
   it('モードを離れたら持ち物を手放す', async () => {
     const { app } = await boot();
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     expect(app.unityView).not.toBeNull();
 
     app.releaseUnity();
@@ -286,7 +286,7 @@ describe('ステージ（要件 13）', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
 
     const row = app.unityNode?.rows.find((r) => r.key === 'm_LocalScale.x');
     bridge.calls.length = 0;
@@ -307,7 +307,7 @@ describe('ステージ（要件 13）', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
 
     const row = app.unityNode?.rows.find((r) => r.key === 'm_LocalScale.x');
     bridge.calls.length = 0;
@@ -321,7 +321,7 @@ describe('ステージ（要件 13）', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
 
     const row = app.unityNode?.rows.find((r) => r.key === 'm_LocalScale.x');
     bridge.calls.length = 0;
@@ -335,7 +335,7 @@ describe('ステージ（要件 13）', () => {
   it('更新（reloadActive）でも diff:get を呼ばない', async () => {
     const { app, bridge } = await boot();
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     bridge.calls.length = 0;
 
     await app.reloadActive();
@@ -349,7 +349,7 @@ describe('ステージ（要件 13）', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: true });
+    await app.select({ path: 'Assets/Player.prefab', side: 'staged' });
 
     const row = app.unityNode?.rows.find((r) => r.key === 'm_LocalScale.x');
     bridge.calls.length = 0;
@@ -364,7 +364,7 @@ describe('ステージ（要件 13）', () => {
       b.unityNodeDetails.set('100', detail({ nodeId: '100' }));
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
 
     const same = app.unityNode?.rows.find((r) => r.key === 'm_LocalScale.y');
     expect(same?.selection).toBeNull();
@@ -381,7 +381,7 @@ describe('展開できないファイル', () => {
       b.unityStageable = false;
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Script.cs', staged: false });
+    await app.select({ path: 'Assets/Script.cs', side: 'unstaged' });
 
     expect(app.unityView?.format).toBe('not-prefab');
     expect(app.unityView?.nodes).toHaveLength(0);
@@ -395,7 +395,7 @@ describe('展開できないファイル', () => {
       b.unityRefusal = 'binary';
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Bin.prefab', staged: false });
+    await app.select({ path: 'Assets/Bin.prefab', side: 'unstaged' });
 
     expect(app.unityView?.format).toBe('binary');
     expect(bridge.calls.some((c) => c.name === 'unityGetNode')).toBe(false);
@@ -425,7 +425,7 @@ describe('GameObject 単位の解消', () => {
       b.unityNodeDetails.set('101', detail());
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
 
     app.chooseUnityUnit('100', 'theirs');
     await app.writeUnityResolution();
@@ -443,7 +443,7 @@ describe('GameObject 単位の解消', () => {
       b.unityConflict = conflictOf('t1');
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     app.chooseUnityUnit('100', 'ours');
     app.chooseUnityUnit('100', 'ours');
     expect(app.unityChoices.has('100')).toBe(false);
@@ -454,9 +454,9 @@ describe('GameObject 単位の解消', () => {
       b.unityConflict = conflictOf('t1');
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     app.chooseUnityUnit('100', 'ours');
-    await app.select({ path: 'Assets/Other.prefab', staged: false });
+    await app.select({ path: 'Assets/Other.prefab', side: 'unstaged' });
     expect(app.unityChoices.size).toBe(0);
   });
 
@@ -466,7 +466,7 @@ describe('GameObject 単位の解消', () => {
       b.requireConfirmation = 'unityResolveConflict';
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     app.chooseUnityUnit('100', 'ours');
     await app.writeUnityResolution();
     expect(app.pendingConfirmation?.confirmation.action).toBe('overwrite-conflict-worktree');
@@ -481,7 +481,7 @@ describe('GameObject 単位の解消', () => {
       b.requireConfirmation = 'mergeAbort';
     });
     await app.enterUnityMode();
-    await app.select({ path: 'Assets/Player.prefab', staged: false });
+    await app.select({ path: 'Assets/Player.prefab', side: 'unstaged' });
     await app.abortMerge();
     expect(app.pendingConfirmation?.confirmation.action).toBe('abort-merge');
     await app.acceptConfirmation();

@@ -9,7 +9,6 @@ import {
   displayNameOf,
   gitNotFoundHint,
   isExecutableFileName,
-  supportsStagedStash,
   validateIdentityValue,
   validateStashMessage,
   type AppSettings,
@@ -54,6 +53,7 @@ import type {
   CommitResultDto,
   CommitSummaryDto,
   ConflictFileDto,
+  DiffSideDto,
   ConflictResolveRequest,
   ConflictResolveResultDto,
   EnvironmentDto,
@@ -226,7 +226,7 @@ export interface Service {
     confirmed?: boolean,
   ): Promise<OperationResultDto>;
   commit(id: string, req: CommitRequest, confirmed?: boolean): Promise<CommitResultDto>;
-  diffGet(id: string, path: string, staged: boolean): Promise<FileDiffDto | null>;
+  diffGet(id: string, path: string, side: DiffSideDto): Promise<FileDiffDto | null>;
   conflictGet(id: string, path: string): Promise<ConflictFileDto | null>;
   conflictResolve(id: string, req: ConflictResolveRequest): Promise<ConflictResolveResultDto>;
   unityGetView(id: string, path: string, staged: boolean): Promise<UnityViewDto>;
@@ -534,23 +534,6 @@ export function createService(deps: ServiceDeps): Service {
     return { index: stash.index, oid: validOid(stash.oid) };
   };
 
-  /**
-   * `stash push --staged`（#27）が打てる git か（決定 31）。
-   *
-   * **renderer の出し分けに任せない。** ボタンを消すのは親切のためで、
-   * 止めるのはここ（決定 16 の確認を main が強制しているのと同じ考え方）。
-   */
-  const requireStagedStash = (): void => {
-    if (supportsStagedStash(deps.gitVersion()?.version ?? null)) return;
-    throw new HandlerError({
-      kind: 'git-failed',
-      message:
-        'この git では Stash 保存モードを使えません（git 2.35 以降が必要です）。' +
-        'ステージした差分だけを退避する git stash push --staged が無いためです。',
-      detail: deps.gitVersion()?.version.raw ?? null,
-    });
-  };
-
   /** stash の DTO への写し替え。git 層の StashEntry をそのままワイヤへ出さない。 */
   const toStashDto = (entry: {
     readonly index: number;
@@ -566,8 +549,6 @@ export function createService(deps: ServiceDeps): Service {
     shortOid: entry.oid.slice(0, 7),
     authoredAt: entry.authoredAt,
     message: entry.message,
-    // 親 2 つ＝ HEAD と index コミット＝このアプリが作った --staged の stash
-    staged: entry.parents.length === 2,
   });
 
   /** renderer 由来の相対パスを検証してから絶対パスへ直す（規約: git に渡す前に必ず検証）。 */
@@ -877,8 +858,6 @@ export function createService(deps: ServiceDeps): Service {
         gitSource: git?.source ?? null,
         gitVersion: version?.version.raw ?? null,
         sshPath: deps.sshPath(),
-        // 決定 31: 古い git では Stash 保存モードの保存だけを止める
-        supportsStagedStash: supportsStagedStash(version?.version ?? null),
         warning:
           git === null
             ? 'git が見つかりませんでした。Git for Windows を導入するか、設定で git.exe のパスを指定してください。'
@@ -1169,20 +1148,25 @@ export function createService(deps: ServiceDeps): Service {
       return withSignal(id, (signal) => ops.unstageHunks(path, hunks, signal));
     },
 
-    diffGet: async (id, path, staged) => {
+    diffGet: async (id, path, side) => {
+      // renderer 由来の値なので形を確かめる（git の引数を組み立てる材料になる）
+      if (side !== 'unstaged' && side !== 'staged' && side !== 'combined') {
+        throw new HandlerError({ kind: 'internal', message: 'diff の指定が不正です。' });
+      }
       const session = requireSession(id);
       assertInsideRoot(session.root, path);
-      const diff = await withSignal(id, (signal) => session.getDiff(path, staged, signal));
+      const diff = await withSignal(id, (signal) => session.getDiff(path, side, signal));
       if (diff === null) return null;
       // preamble は DTO に載せない（git の内部形式を renderer へ漏らさない）。
-      // 代わりに「hunk 単位で操作できるか」だけを導出して渡す
+      // 代わりに「hunk 単位で操作できるか」だけを導出して渡す。
+      // combined（HEAD → 作業ツリー）は index を挟まないので、ステージ／アンステージの相手にならない
       return {
         path: diff.path,
         oldPath: diff.oldPath,
         binary: diff.binary,
         hunks: diff.hunks,
         truncated: diff.truncated,
-        hunkStageable: canBuildPatch(diff) === null,
+        hunkStageable: side !== 'combined' && canBuildPatch(diff) === null,
       };
     },
 
@@ -1483,7 +1467,6 @@ export function createService(deps: ServiceDeps): Service {
     },
 
     stashSave: async (id, message) => {
-      requireStagedStash();
       const checked = validateStashMessage(message);
       if (!checked.ok) {
         throw new HandlerError({ kind: 'internal', message: describeStashMessageRejection(checked.reason) });
@@ -1517,9 +1500,9 @@ export function createService(deps: ServiceDeps): Service {
     },
 
     /*
-     * #46。外部で `-u` 付きに作られた stash（親が 3 つ）では、未追跡としてだけ
-     * 入っているファイルが `<oid>^ <oid>` の diff に現れない（実測）。そのときだけ
-     * 第 3 親を相手に打ち直す。**このアプリが作った stash では 2 回目は起きない。**
+     * #46。`-u` 付きで作られた stash（親が 3 つ。このアプリの #27 は常にそうなる）では、
+     * 未追跡としてだけ入っているファイルが `<oid>^ <oid>` の diff に現れない（実測）。
+     * そのときだけ第 3 親を相手に打ち直す。
      */
     stashGetDiff: async (id, stash, path) => {
       const session = requireSession(id);

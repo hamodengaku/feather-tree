@@ -14,6 +14,7 @@ import {
   type CommandEndEvent,
   type CommandLogEntryDto,
   type CommandStartEvent,
+  type DiffSideDto,
   type ConflictResolveRequest,
   type ExcelResolveRequestDto,
   type UnityResolveRequestDto,
@@ -83,8 +84,8 @@ const bridge: FeatherTreeBridge = {
   commit: (id: string, req: CommitRequest, confirmed?: boolean) =>
     ipcRenderer.invoke(CHANNELS.commit, id, req, confirmed),
 
-  diffGet: (id: string, path: string, staged: boolean) =>
-    ipcRenderer.invoke(CHANNELS.diffGet, id, path, staged),
+  diffGet: (id: string, path: string, side: DiffSideDto) =>
+    ipcRenderer.invoke(CHANNELS.diffGet, id, path, side),
   conflictGet: (id: string, path: string) => ipcRenderer.invoke(CHANNELS.conflictGet, id, path),
   unityGetView: (id: string, path: string, staged: boolean) =>
     ipcRenderer.invoke(CHANNELS.unityGetView, id, path, staged),

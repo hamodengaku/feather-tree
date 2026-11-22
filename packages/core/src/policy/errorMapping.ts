@@ -47,19 +47,16 @@ const RULES: readonly Rule[] = [
    * stash（決定 31 / 対応表 #27〜#31）。
    *
    * **`CONFLICT` の行より前に置く**。`pop` がコンフリクトした場合は
-   * 既存の CONFLICT の文言で足りるが、下の 4 つはそれぞれ別の手を打つ必要があり、
+   * 既存の CONFLICT の文言で足りるが、下の 3 つはそれぞれ別の手を打つ必要があり、
    * 「git の実行に失敗しました。」では何をすればよいか分からない。
    */
   {
-    // #27 の実測表 5 行目。**stash 自体はできている**ので、そう書かないと二重に保存される
-    test: /Cannot remove worktree changes/i,
+    // #27 の実測表 6 行目。**途中まで戻っていて stash も残る**ので、そう書かないと
+    // 押し直して追跡済みの変更を二重に当ててしまう
+    test: /already exists, no checkout|could not restore untracked files from stash/i,
     message:
-      'ステージした変更を作業ツリーから取り除けませんでした（同じ箇所に未ステージの変更が重なっています）。' +
-      'stash は作成済みです。残った変更を確認してください。',
-  },
-  {
-    test: /No staged changes/i,
-    message: 'ステージした変更がありません。stash に保存するものをステージしてください。',
+      'stash の未追跡ファイルと同じ名前のファイルが作業ツリーにあるため、そのファイルを戻せませんでした。' +
+      'それ以外の変更は戻っており、stash は残っています。同名のファイルを確認してください。',
   },
   {
     test: /You do not have the initial commit yet/i,

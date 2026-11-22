@@ -123,7 +123,7 @@
     <button
       class="activity-btn icon"
       class:active={mode === 'stash'}
-      title="Stash 保存モード（ステージした差分だけを退避する）"
+      title="Stash 保存モード（変更と未追跡ファイルをすべて退避する）"
       aria-pressed={mode === 'stash'}
       onclick={() => void app.setViewMode('stash')}
     >

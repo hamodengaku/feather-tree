@@ -10,7 +10,7 @@ import {
   getStashFiles,
   listStashes,
   parseStashList,
-  pushStagedStash,
+  pushStash,
 } from '../src/index.js';
 import { createFixture, type Fixture } from './fixture.js';
 
@@ -22,7 +22,7 @@ const NUL = String.fromCharCode(0);
  * stash（決定 31 / 対応表 #27〜#31、#45、#46）。
  *
  * **このファイルは docs/02-git-command-map.md #27 の実測表の写し**である。
- * あの表は「なぜ `--staged` なのか」「なぜ失敗しても取り直すのか」の根拠なので、
+ * あの表は「なぜ `--staged` をやめたのか」「なぜ `--index` を付けないのか」の根拠なので、
  * git 側の挙動が変わったらここが落ちて気づけるようにしてある。
  */
 describe('stash (対応表 #27〜#31、#45、#46)', () => {
@@ -43,91 +43,68 @@ describe('stash (対応表 #27〜#31、#45、#46)', () => {
   const read = (rel: string): Promise<string> => readFile(join(fx.dir, rel), 'utf8');
   const exists = (rel: string): boolean => existsSync(join(fx.dir, rel));
 
-  describe('#27 push --staged: ステージした差分だけを退避する', () => {
-    it('ステージ済みだけのファイルは、index からも作業ツリーからも消える', async () => {
+  describe('#27 push --include-untracked: 変更と未追跡をすべて退避する', () => {
+    it('ステージの有無を問わず、追跡済みの変更が index からも作業ツリーからも消える', async () => {
       await fx.write('tracked.txt', ['a', 'B', 'c', 'd', 'e', 'f', 'g', 'h'].join(LF) + LF);
       await fx.run('add', 'tracked.txt');
+      await fx.write('other.txt', 'x' + LF + 'unstaged' + LF);
 
-      await pushStagedStash(fx.ctx, '退避その 1');
+      await pushStash(fx.ctx, '退避その 1');
 
       expect(await read('tracked.txt')).toContain('a' + LF + 'b' + LF);
+      expect(await read('other.txt')).toBe('x' + LF);
+      expect(await fx.run('status', '--porcelain')).toBe('');
       const list = await listStashes(fx.ctx);
       expect(list).toHaveLength(1);
       expect(list[0]?.message).toContain('退避その 1');
-      // --staged の stash は親が 2 つ（HEAD と index コミット）。3 つ目の未追跡コミットは無い
-      expect(list[0]?.parents).toHaveLength(2);
+      // -u を付けると、未追跡が無くても 3 つ目の親（空の未追跡コミット）ができる（実測）
+      expect(list[0]?.parents).toHaveLength(3);
     });
 
-    it('git add 済みの未追跡ファイルも入り、ディスクからも消える（追跡／未追跡を問わない）', async () => {
-      await fx.write('added.txt', 'new' + LF);
-      await fx.run('add', 'added.txt');
-
-      await pushStagedStash(fx.ctx, '未追跡も');
-
-      expect(exists('added.txt')).toBe(false);
-      const files = await getStashFiles(fx.ctx, (await listStashes(fx.ctx))[0]?.oid ?? '');
-      expect(files).toEqual([{ status: 'A', path: 'added.txt', origPath: null }]);
-    });
-
-    it('ステージしていないもの（未ステージ・完全な未追跡）は動かさない', async () => {
-      await fx.write('tracked.txt', ['A', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].join(LF) + LF);
-      await fx.run('add', 'tracked.txt');
-      // 以下はステージしない
-      await fx.write('other.txt', 'x' + LF + 'y' + LF);
+    it('ignore されていない未追跡も入り、ignore 済みは残る', async () => {
+      await fx.write('.gitignore', 'ignored.txt' + LF);
+      await fx.run('add', '.gitignore');
+      await fx.run('commit', '-m', 'ignore');
       await fx.write('loose.txt', 'untracked' + LF);
+      await fx.write('ignored.txt', 'ignored' + LF);
 
-      await pushStagedStash(fx.ctx, 'ステージ分だけ');
+      await pushStash(fx.ctx, '未追跡も');
 
-      expect(await read('other.txt')).toBe('x' + LF + 'y' + LF);
-      expect(await read('loose.txt')).toBe('untracked' + LF);
-      const files = await getStashFiles(fx.ctx, (await listStashes(fx.ctx))[0]?.oid ?? '');
-      expect(files.map((f) => f.path)).toEqual(['tracked.txt']);
-    });
-
-    it('同じファイルの離れた行なら、ステージ分だけが退避され未ステージ分は残る', async () => {
-      const base = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
-      await fx.write('tracked.txt', [...base.slice(0, 1), 'STAGED', ...base.slice(2)].join(LF) + LF);
-      await fx.run('add', 'tracked.txt');
-      await fx.write(
-        'tracked.txt',
-        [...base.slice(0, 1), 'STAGED', ...base.slice(2, 7), 'WORKTREE'].join(LF) + LF,
-      );
-
-      await pushStagedStash(fx.ctx, '離れた行');
-
-      const after = await read('tracked.txt');
-      // ステージした行は元に戻り、未ステージの行だけが残る
-      expect(after).toContain('b' + LF);
-      expect(after).not.toContain('STAGED');
-      expect(after).toContain('WORKTREE');
+      expect(exists('loose.txt')).toBe(false);
+      expect(exists('ignored.txt')).toBe(true);
+      const entry = (await listStashes(fx.ctx))[0];
+      const files = await getStashFiles(fx.ctx, entry?.oid ?? '');
+      expect(files.map((f) => f.path)).toEqual(['loose.txt']);
     });
 
     /*
-     * docs/02-git-command-map.md #27 の実測表 5 行目。**失敗しても stash はできている。**
-     * これが「失敗の側でも #2 / #28 を取り直す」根拠なので、挙動が変わったら気づきたい。
+     * docs/02-git-command-map.md #27 の実測表 5 行目。`--staged` では
+     * `Cannot remove worktree changes` になっていた形。素の push では成功する。
      */
-    it('ステージ分と未ステージ分が近接していると失敗するが、stash だけはできている', async () => {
+    it('ステージ後に同じ箇所を編集したファイルや、add 後に編集した新規ファイルも退避できる', async () => {
       await fx.write('near.txt', ['a', 'b', 'c'].join(LF) + LF);
       await fx.run('add', '-A');
       await fx.run('commit', '-m', 'near');
       await fx.write('near.txt', ['a', 'B', 'c'].join(LF) + LF);
       await fx.run('add', 'near.txt');
       await fx.write('near.txt', ['a', 'B', 'C'].join(LF) + LF);
+      await fx.write('added.txt', 'one' + LF);
+      await fx.run('add', 'added.txt');
+      await fx.write('added.txt', 'one' + LF + 'two' + LF);
 
-      await expect(pushStagedStash(fx.ctx, '近接')).rejects.toBeInstanceOf(GitCommandError);
+      await pushStash(fx.ctx, '近接');
 
-      // 作業ツリーは動いていないのに stash は積まれている
-      expect(await read('near.txt')).toBe(['a', 'B', 'C'].join(LF) + LF);
+      expect(await read('near.txt')).toBe(['a', 'b', 'c'].join(LF) + LF);
+      expect(exists('added.txt')).toBe(false);
       expect(await listStashes(fx.ctx)).toHaveLength(1);
     });
 
-    it('ステージが 1 つも無ければ失敗し、stash は作られない', async () => {
-      await fx.write('tracked.txt', 'changed' + LF);
-
-      // 例外の message は定型文なので、git の言い分は stderr で見る
-      const failure = await pushStagedStash(fx.ctx, '何も無い').catch((err: unknown) => err);
-      expect(failure).toBeInstanceOf(GitCommandError);
-      expect((failure as GitCommandError).stderr).toMatch(/No staged changes/i);
+    /*
+     * 実測表 2 行目。**exit 0 のまま何もしない**ので例外にならない。
+     * 0 件で押させないのは renderer の責務（canSaveStash）。
+     */
+    it('退避するものが無ければ、成功扱いのまま stash は作られない', async () => {
+      await pushStash(fx.ctx, '何も無い');
       expect(await listStashes(fx.ctx)).toHaveLength(0);
     });
   });
@@ -137,7 +114,7 @@ describe('stash (対応表 #27〜#31、#45、#46)', () => {
       for (const name of ['one', 'two', 'three']) {
         await fx.write('tracked.txt', name + LF);
         await fx.run('add', 'tracked.txt');
-        await pushStagedStash(fx.ctx, name);
+        await pushStash(fx.ctx, name);
       }
 
       const before = await listStashes(fx.ctx);
@@ -165,7 +142,7 @@ describe('stash (対応表 #27〜#31、#45、#46)', () => {
     it('apply は展開して stash を残し、pop は展開して消す', async () => {
       await fx.write('tracked.txt', 'applied' + LF);
       await fx.run('add', 'tracked.txt');
-      await pushStagedStash(fx.ctx, '展開する');
+      await pushStash(fx.ctx, '展開する');
 
       await applyStash(fx.ctx, 0, false);
       expect(await read('tracked.txt')).toBe('applied' + LF);
@@ -185,7 +162,7 @@ describe('stash (対応表 #27〜#31、#45、#46)', () => {
     it('--index を付けないので、戻ってきた変更は未ステージになる', async () => {
       await fx.write('tracked.txt', 'unstaged-after-pop' + LF);
       await fx.run('add', 'tracked.txt');
-      await pushStagedStash(fx.ctx, 'ステージ状態は戻らない');
+      await pushStash(fx.ctx, 'ステージ状態は戻らない');
 
       await applyStash(fx.ctx, 0, true);
 
@@ -195,12 +172,36 @@ describe('stash (対応表 #27〜#31、#45、#46)', () => {
     });
   });
 
+  /*
+   * 実測表 6 行目。退避した未追跡と同名のファイルがあると、**追跡済みの変更と他の未追跡は
+   * 戻るのに、衝突したファイルだけ戻らず** exit 1 になり、stash も残る。
+   * エラー文（errorMapping）が「途中まで戻っている」と言う根拠。
+   */
+  describe('#29 / #30 未追跡の衝突', () => {
+    it('同名の未追跡ファイルがあると、そのファイルだけ戻らずに失敗し stash は残る', async () => {
+      await fx.write('tracked.txt', 'stashed-change' + LF);
+      await fx.write('loose.txt', 'stashed' + LF);
+      await fx.write('other-new.txt', 'other' + LF);
+      await pushStash(fx.ctx, '衝突する');
+      await fx.write('loose.txt', 'mine' + LF);
+
+      const failure = await applyStash(fx.ctx, 0, true).catch((err: unknown) => err);
+      expect(failure).toBeInstanceOf(GitCommandError);
+      expect((failure as GitCommandError).stderr).toMatch(/already exists, no checkout/);
+
+      expect(await read('loose.txt')).toBe('mine' + LF);
+      expect(await read('tracked.txt')).toBe('stashed-change' + LF);
+      expect(await read('other-new.txt')).toBe('other' + LF);
+      expect(await listStashes(fx.ctx)).toHaveLength(1);
+    });
+  });
+
   describe('#31 drop', () => {
     it('指定した 1 件だけを消す', async () => {
       for (const name of ['one', 'two']) {
         await fx.write('tracked.txt', name + LF);
         await fx.run('add', 'tracked.txt');
-        await pushStagedStash(fx.ctx, name);
+        await pushStash(fx.ctx, name);
       }
 
       await dropStash(fx.ctx, 0);
@@ -224,7 +225,7 @@ describe('stash (対応表 #27〜#31、#45、#46)', () => {
       await fx.write('tracked.txt', ['a', 'B', 'c', 'd', 'e', 'f', 'g', 'h'].join(LF) + LF);
       await fx.write('fresh.txt', 'fresh' + LF);
       await fx.run('add', '-A');
-      await pushStagedStash(fx.ctx, '中身を読む');
+      await pushStash(fx.ctx, '中身を読む');
 
       const entry = (await listStashes(fx.ctx))[0];
       expect(entry).toBeDefined();
@@ -243,21 +244,21 @@ describe('stash (対応表 #27〜#31、#45、#46)', () => {
     it('その stash に無いファイルは null（別の stash の中身を出さない）', async () => {
       await fx.write('tracked.txt', 'only-this' + LF);
       await fx.run('add', 'tracked.txt');
-      await pushStagedStash(fx.ctx, '1 ファイルだけ');
+      await pushStash(fx.ctx, '1 ファイルだけ');
 
       const oid = (await listStashes(fx.ctx))[0]?.oid ?? '';
       expect(await getStashFileDiff(fx.ctx, oid, 'other.txt')).toBeNull();
     });
 
     /*
-     * 外部で `-u` 付きに作られた stash（親が 3 つ）。未追跡としてだけ入っている
+     * `-u` 付きの stash（親が 3 つ。#27 も未追跡があればそうなる）。未追跡としてだけ入っている
      * ファイルは第 1 親との diff に出てこないので、第 3 親を相手に打ち直す
      * （docs/02-git-command-map.md #46 の注記）。
      */
-    it('外部の -u 付き stash は、未追跡分が第 3 親にしか無い', async () => {
+    it('-u 付き stash は、未追跡分が第 3 親にしか無い', async () => {
       await fx.write('tracked.txt', 'modified' + LF);
       await fx.write('loose.txt', 'brand new' + LF);
-      await fx.run('stash', 'push', '--include-untracked', '--message=外部');
+      await pushStash(fx.ctx, '未追跡入り');
 
       const entry = (await listStashes(fx.ctx))[0];
       expect(entry?.parents).toHaveLength(3);

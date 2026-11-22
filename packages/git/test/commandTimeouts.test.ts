@@ -98,11 +98,11 @@ describe('読み取り系コマンドのタイムアウト配線', () => {
   });
 
   it('#18 / #19 diff、#20 log、#21 show、#36 は 120 秒', async () => {
-    const diff = await capture(() => getFileDiff(ctx, 'a.txt', false));
+    const diff = await capture(() => getFileDiff(ctx, 'a.txt', 'unstaged'));
     expect(diff.args).toContain('diff');
     expect(diff.timeoutMs).toBe(DIFF_TIMEOUT_MS);
 
-    const staged = await capture(() => getFileDiff(ctx, 'a.txt', true));
+    const staged = await capture(() => getFileDiff(ctx, 'a.txt', 'staged'));
     expect(staged.timeoutMs).toBe(DIFF_TIMEOUT_MS);
 
     const log = await capture(() => getLog(ctx));

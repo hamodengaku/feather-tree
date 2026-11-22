@@ -3,8 +3,13 @@ import type { FileEntry, StatusCounts, StatusSnapshot } from '@feathertree/git';
 /**
  * 'changes' は「ステージされていない変更すべて」（未ステージ + 未追跡 + 未マージ）。
  * SourceTree / Fork 風の 2 リスト構成（ステージ済み / 変更）を 1 回の問い合わせで作るため。
+ *
+ * 'all' は「変更のあるパスすべてを 1 回ずつ」。ステージ済みかつ未ステージの変更もある
+ * ファイル（`MM` など）は 'staged' と 'changes' の両方に現れるが、'all' では 1 行になる。
+ * Stash 保存モード（決定 31）の一覧に使う——そこでは 2 つの一覧に跨がると
+ * 「別々のものが退避される」と誤認させるため。
  */
-export type StatusGroup = 'staged' | 'unstaged' | 'untracked' | 'unmerged' | 'changes';
+export type StatusGroup = 'staged' | 'unstaged' | 'untracked' | 'unmerged' | 'changes' | 'all';
 
 export interface StatusFilter {
   readonly group?: StatusGroup;
@@ -120,5 +125,8 @@ function inGroup(entry: FileEntry, group: StatusGroup): boolean {
     case 'changes':
       if (entry.kind === 'untracked' || entry.kind === 'unmerged') return true;
       return (entry.kind === 'ordinary' || entry.kind === 'renamed') && entry.worktree !== '.';
+    case 'all':
+      // 無視（'!'）は #2 が --ignored なしなので来ないが、来ても変更ではないので出さない
+      return entry.kind !== 'ignored';
   }
 }
