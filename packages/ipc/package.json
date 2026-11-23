@@ -9,6 +9,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@feathertree/base-contract": "*"
+    "@feathertree/base-contract": "*",
+    "@feathertree/domain": "*"
   }
 }

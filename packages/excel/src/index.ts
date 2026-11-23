@@ -57,6 +57,7 @@ export {
   encodeCsvField,
   splitCsvConflict,
   type CsvConflictSplit,
+  type CsvMarkerScan,
   type CsvRecordSpan,
   type CsvRowPlan,
   type CsvSpans,
@@ -66,6 +67,12 @@ export { mergeXlsx, XlsxMergeError, type XlsxMergeInput, type XlsxSheetMerge } f
 export type { OutRow } from './write/sheet.js';
 export { editedCell } from './write/sheet.js';
 export { inspectXlsx, type CellBox, type SheetInspection, type TableHeader } from './write/package.js';
+export {
+  sheetConflictTargets,
+  type ConflictBlockReason,
+  type ConflictBlockedTarget,
+  type SheetConflictTargets,
+} from './conflict/targets.js';
 export { type Deflater } from './write/zipWriter.js';
 export { cellAddress, columnName, parseCellRef, parseRange, MAX_COLS, MAX_ROWS, type CellRange, type CellRef } from './sheet/ref.js';
 export { columnWidthPx, rowHeightPx, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PT } from './sheet/worksheet.js';
@@ -113,7 +120,7 @@ export {
   type SheetMark,
   type WorkbookComparison,
 } from './compare/compare.js';
-export { HIDDEN_NEW, HIDDEN_OLD, buildGeometry, type SheetGeometry } from './compare/geometry.js';
+export { HIDDEN_NEW, HIDDEN_OLD, buildGeometry, type SheetGeometry, type SheetSideGeometry } from './compare/geometry.js';
 export { buildRowPage, cellDetail, cellSideIn, type CellDetail, type CellSide, type RowPageEntry, type RowSide } from './compare/pages.js';
 export {
   buildRowDiff,

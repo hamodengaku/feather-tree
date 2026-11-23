@@ -13,6 +13,8 @@
 /** どのアプリでも使う失敗の種別。アプリ固有の種別はこれを合併して拡張する。 */
 export type BaseErrorKind =
   | 'cancelled'
+  /** 境界を越えて届いた入力の形が、契約と合わない（schema.ts の検査に落ちた）。 */
+  | 'invalid-input'
   | 'invalid-path'
   | 'needs-confirmation'
   | 'not-found'
@@ -32,6 +34,12 @@ export interface ConfirmationDto {
   readonly confirmLabel: string;
   /** 復旧手段があるか。無い操作はより強い警告を出す。 */
   readonly recoverable: boolean;
+  /**
+   * 確認の続きを実行するための、1 回限りの合言葉（dispatcher.ts が添える）。
+   * 承認されたら、同じ呼び出しを送り直すのではなく、これを `confirm(token)` に渡す。
+   * 確認できない呼び出しで断られたときは付かない。
+   */
+  readonly token?: string;
 }
 
 export interface BaseErrorDto<K extends string = BaseErrorKind> {

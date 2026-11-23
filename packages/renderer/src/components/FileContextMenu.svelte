@@ -64,7 +64,7 @@
     background: var(--app-bg-surface);
     border: 1px solid var(--app-border-strong);
     border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+    box-shadow: var(--app-shadow-menu);
   }
 
   .menu-item {

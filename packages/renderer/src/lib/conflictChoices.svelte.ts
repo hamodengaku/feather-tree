@@ -1,7 +1,7 @@
 /*
  * Excel 差分モードのコンフリクトの採り方（決定 34）。ExcelState が 1 つ持つ。
  *
- * キーは揃えた座標（@feathertree/conflict-plan の cellKey / lineKey）。conflict-plan の ChoiceMaps を満たすので、
+ * キーは揃えた座標（@feathertree/domain の cellKey / lineKey）。conflict-plan の ChoiceMaps を満たすので、
  * そのまま SheetRules に渡せる（SvelteMap を読むので、規則を作り直す $derived が変更を購読する）。
  *
  * **比較の出どころ（パス・source・指紋）が同じ間だけ持ち越す**——更新・ウィンドウ復帰ではトークンが変わるが、
@@ -17,7 +17,7 @@ import {
   type BothOrder,
   type ChoiceMaps,
   type ConflictSide,
-} from '@feathertree/conflict-plan';
+} from '@feathertree/domain';
 import type { ExcelCellChoicesDto, ExcelViewDto } from '@feathertree/ipc';
 import { SvelteMap } from 'svelte/reactivity';
 

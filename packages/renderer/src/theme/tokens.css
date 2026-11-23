@@ -46,6 +46,14 @@
   --app-excel-filler-stripe: #e0e0e0;
   /* 選んだセルの枠（Excel の緑） */
   --app-excel-selection: #217346;
+  /*
+   * 浮かぶもの（ダイアログ・右クリックメニュー）の幕と影。**全テーマ共通なので theme.ts は流し込まない。**
+   * 黒を半透明で重ねる作りなので、地色が明るくても暗くても同じ値で背後が沈み、板が浮いて見える。
+   * メニューの影がダイアログより浅いのは、その場に小さく出るもので、画面全体を覆うものではないため。
+   */
+  --app-bg-backdrop: rgb(0 0 0 / 45%);
+  --app-shadow-modal: 0 8px 32px rgb(0 0 0 / 40%);
+  --app-shadow-menu: 0 8px 24px rgb(0 0 0 / 35%);
   /* マーブル模様は起動時に JS が乱数で決める（lib/theme.ts）。CSS では固定できないので none。 */
   --app-bg-app-image: none;
 

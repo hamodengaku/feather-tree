@@ -1,8 +1,6 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { WRITE_PREFIX } from '../execution/gitEnvironment.js';
+import { runGitChecked } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
 import { withPatchFile } from '../execution/pathspecFile.js';
-import { runGitText } from '../execution/spawnGit.js';
 import { buildHunkPatch, type HunkPick, type PatchDirection } from '../parsing/patch.js';
 import type { FileDiff } from '../model/types.js';
 import type { GitContext } from './context.js';
@@ -15,6 +13,23 @@ export interface ApplyHunksOptions {
    */
   readonly contextLines?: number;
 }
+
+const APPLY = gitCommand({
+  rows: [
+    { id: 33, title: 'hunk / 行をステージ', command: '`apply --cached [--unidiff-zero] <tmp.patch>`' },
+    { id: 34, title: 'hunk / 行をアンステージ', command: '`apply --cached --reverse [--unidiff-zero] <tmp.patch>`' },
+  ],
+  kind: 'write',
+  timeout: 'none',
+  args: (file: string, direction: PatchDirection, contextLines: number | undefined) => [
+    'apply',
+    '--cached',
+    ...(direction === 'unstage' ? ['--reverse'] : []),
+    ...(contextLines === 0 ? ['--unidiff-zero'] : []),
+    file,
+  ],
+  label: () => ['apply', '--cached'],
+});
 
 /**
  * 対応表 #33 / #34: 選択された hunk / 行だけを index に適用する。
@@ -32,18 +47,10 @@ export async function applyHunks(
   direction: PatchDirection,
   options: ApplyHunksOptions = {},
 ): Promise<number> {
-  const { patch, changedLines } = buildHunkPatch(diff, picks, direction);
+  const { patch, changedLines, encoding } = buildHunkPatch(diff, picks, direction);
 
-  const args = [...WRITE_PREFIX, 'apply', '--cached'];
-  if (direction === 'unstage') args.push('--reverse');
-  if (options.contextLines === 0) args.push('--unidiff-zero');
-
-  await withPatchFile(ctx.tempDir, patch, async (file) => {
-    const { exit } = await runGitText(
-      commandFor(ctx, [...args, file]),
-      ctx.signal,
-    );
-    if (exit.code !== 0) throw new GitCommandError(['apply', '--cached'], exit.code, exit.stderr);
+  await withPatchFile(ctx.tempDir, patch, encoding, async (file) => {
+    await runGitChecked(APPLY.invoke(ctx, [file, direction, options.contextLines]), ctx.signal);
   });
 
   return changedLines;

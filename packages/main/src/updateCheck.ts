@@ -2,8 +2,8 @@
  * 更新通知（決定 29）: main 側の確認処理。
  *
  * fetch を注入可能にしてあるので、実 HTTP を通さずテストできる。
- * ここでは electron を import しない（`net.fetch` を渡すのは呼び出し側 = handlers/update.ts）。
- * その代わりに ipcMain / shell への配線はしない——それも handlers/update.ts の役目。
+ * ここでは electron を import しない（`net.fetch` を渡すのは呼び出し側 = host/electron.ts）。
+ * その代わりに ipcMain / shell への配線はしない——呼び出しの受け口は features/update.ts、Electron への配線は host/electron.ts の役目。
  */
 
 import { evaluateLatestRelease, parseReleaseTag, shouldCheck } from '@feathertree/core';
@@ -102,6 +102,18 @@ export interface UpdateCheckSettings {
   readonly checkForUpdates: boolean;
   readonly lastUpdateCheckAt: number | null;
   readonly dismissedUpdateVersion: string | null;
+}
+
+/** 設定から、更新の確認に要る値を取り出す（好みの `checkForUpdates` と、内部の記録の 2 つ）。 */
+export function updateCheckSettingsOf(settings: {
+  readonly preferences: { readonly checkForUpdates: boolean };
+  readonly internal: { readonly lastUpdateCheckAt: number | null; readonly dismissedUpdateVersion: string | null };
+}): UpdateCheckSettings {
+  return {
+    checkForUpdates: settings.preferences.checkForUpdates,
+    lastUpdateCheckAt: settings.internal.lastUpdateCheckAt,
+    dismissedUpdateVersion: settings.internal.dismissedUpdateVersion,
+  };
 }
 
 export interface UpdateCheckDeps {

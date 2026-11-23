@@ -1,9 +1,12 @@
+import { classifyGitFailure, type GitFailureReason } from '@feathertree/git';
 import type { CloneMode } from '../clone/cloneProgress.js';
+import { gitInstallGuide } from './gitInstallGuide.js';
 
 /*
  * クローン失敗時のヒント（docs/02-git-command-map.md「クローン失敗時のヒント」）。
  *
  * errorMapping.ts が 1 行の日本語に写すのに対し、こちらは「次に何をすればよいか」まで書く。
+ * どちらも git 層の失敗の分類（execution/failure.ts）から引く。ここは「理由 → ヒント」の表だけを持つ。
  * アプリは設定を書き換えない。必要ならコマンドを示すだけ（利用者が自分で打つ）。
  */
 
@@ -57,14 +60,15 @@ function sshTestCommand(url: string): string | null {
 
 interface Rule {
   readonly id: string;
-  readonly test: RegExp;
+  /** どれか 1 つでも当たれば、このヒントを出す。 */
+  readonly reasons: readonly GitFailureReason[];
   readonly hint: (ctx: CloneHintContext) => Omit<CloneHint, 'id'>;
 }
 
 const RULES: readonly Rule[] = [
   {
     id: 'destination-exists',
-    test: /destination path .* already exists and is not an empty directory/i,
+    reasons: ['destination-exists'],
     hint: () => ({
       title: '保存先に同じ名前のフォルダがあり、空ではありません',
       body: '「戻る」でフォルダ名を変えるか、別の保存先を選んでください。前回クローン時のゴミなら、フォルダを削除してからやり直してください。',
@@ -73,7 +77,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'ssh-host-key',
-    test: /Host key verification failed/i,
+    reasons: ['ssh-host-key'],
     hint: (ctx) => ({
       title: 'SSH の初回接続の確認が済んでいません',
       body:
@@ -85,7 +89,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'ssh-publickey',
-    test: /Permission denied \(publickey/i,
+    reasons: ['ssh-publickey-denied'],
     hint: (ctx) => ({
       title: 'SSH の鍵が登録されていないか、見つかりません',
       body:
@@ -100,7 +104,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'ssh-port',
-    test: /connect to host .* port \d+: (Connection timed out|Connection refused|Network is unreachable)/i,
+    reasons: ['ssh-port'],
     hint: (ctx) => {
       const endpoint = sshEndpoint(ctx.url);
       const example =
@@ -118,7 +122,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'ssh-resolve',
-    test: /Could not resolve hostname/i,
+    reasons: ['hostname-unresolved'],
     hint: () => ({
       title: 'サーバー名が見つかりません',
       body: 'URL のホスト名の綴りを確認してください。',
@@ -127,7 +131,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'ssh-legacy',
-    test: /no matching (host key type|key exchange method|cipher)/i,
+    reasons: ['ssh-legacy'],
     hint: () => ({
       title: 'サーバーの SSH の方式が古く、接続を拒否されました',
       body: 'サーバー管理者に SSH の更新を依頼するか、https の URL でクローンしてください。',
@@ -136,7 +140,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'ssh-closed',
-    test: /kex_exchange_identification|Connection closed by remote host|Connection reset by peer/i,
+    reasons: ['ssh-closed'],
     hint: () => ({
       title: 'サーバーが接続を切りました',
       body: 'ポート番号が SSH のものでないか、サーバーが混み合っている可能性があります。少し待ってから再実行し、続くようなら管理者に確認してください。',
@@ -145,7 +149,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'ssh-permissions',
-    test: /Bad owner or permissions on/i,
+    reasons: ['ssh-permissions'],
     hint: () => ({
       title: '.ssh フォルダの権限が正しくありません',
       body: 'エラーに出ているファイル（~/.ssh/config など）が、自分以外のユーザーからも読める設定になっています。自分以外のアクセス権を外してください。',
@@ -154,7 +158,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'https-certificate',
-    test: /SSL certificate problem|unable to get local issuer certificate|self[- ]signed certificate/i,
+    reasons: ['https-certificate'],
     hint: () => ({
       title: 'サーバーの証明書を確認できません',
       body: '独自に立てたサーバーや、社内のプロキシが証明書を差し替えている可能性があります。',
@@ -163,7 +167,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'https-auth',
-    test: /could not read Username|Authentication failed|could not read Password|HTTP Basic: Access denied/i,
+    reasons: ['auth-no-username', 'auth-failed', 'auth-no-password', 'http-basic-denied'],
     hint: () => ({
       title: 'https の認証に失敗しました',
       body:
@@ -174,7 +178,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'https-proxy',
-    test: /Proxy CONNECT aborted|Received HTTP code 407|proxy/i,
+    reasons: ['proxy'],
     hint: () => ({
       title: 'プロキシを通過できません',
       body: 'ネットワークのプロキシ設定が必要です。アドレスは管理者に確認してください。',
@@ -183,7 +187,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'repository-not-found',
-    test: /Repository not found|does not appear to be a git repository|The project you were looking for could not be found|HTTP code 404|returned error: 404/i,
+    reasons: ['repository-not-found', 'not-a-git-remote', 'project-not-found', 'http-404'],
     hint: () => ({
       title: 'リポジトリが見つかりません',
       body: 'URL の綴りを確認してください。非公開のリポジトリの場合、アクセス権がない可能性もあります。ブラウザでそのリポジトリを開けるか確認してください。',
@@ -192,7 +196,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'network',
-    test: /RPC failed|early EOF|remote end hung up|curl \d*\s*(18|28|56|92)|HTTP\/2 stream|Operation timed out|transfer closed with outstanding read data|unexpected disconnect|index-pack failed/i,
+    reasons: ['network'],
     hint: (ctx) => ({
       title: '通信が途中で切れました',
       body:
@@ -204,7 +208,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'path-too-long',
-    test: /Filename too long|Clone succeeded, but checkout failed/i,
+    reasons: ['filename-too-long', 'checkout-failed-after-clone'],
     hint: () => ({
       title: '履歴は取れましたが、ファイルを書き出せませんでした',
       body:
@@ -216,7 +220,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'invalid-path',
-    test: /invalid path/i,
+    reasons: ['invalid-path'],
     hint: () => ({
       title: 'Windows で使えないファイル名が含まれています',
       body: 'aux / con / nul のような予約された名前や、末尾が空白・ドットの名前は Windows では作れません。リポジトリ側でファイル名を変えてもらう必要があります。',
@@ -225,7 +229,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'lfs-quota',
-    test: /over (its )?(data )?quota|exceeded .*(storage|bandwidth)/i,
+    reasons: ['lfs-quota'],
     hint: () => ({
       title: 'LFS の容量（または転送量）の上限を超えています',
       body: 'サーバー側の制限です。履歴だけはクローンできています。',
@@ -234,7 +238,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'lfs-failed',
-    test: /smudge filter lfs failed|batch response|LFS: |git-lfs.*(failed|error)|external filter .*lfs/i,
+    reasons: ['lfs-smudge-failed', 'lfs-batch-response', 'lfs-message', 'git-lfs-error', 'lfs-external-filter'],
     hint: () => ({
       title: 'LFS ファイルの取得に失敗しました',
       body: 'LFS の認証や通信が原因のことが多いです。時間をおいて、クローンしたフォルダで次を実行すると続きから取得できます。',
@@ -243,7 +247,7 @@ const RULES: readonly Rule[] = [
   },
   {
     id: 'disk',
-    test: /No space left|not enough space|unable to create file|unable to unlink|Permission denied(?! \()|could not create work tree dir|Invalid argument/i,
+    reasons: ['disk'],
     hint: () => ({
       title: 'ファイルを書き込めません',
       body:
@@ -266,17 +270,19 @@ const GENERIC: CloneHint = {
  * 複数の stderr（大規模クローンで複数の手が失敗した場合）はつなげて渡す。
  */
 export function cloneHints(stderr: string, ctx: CloneHintContext): CloneHint[] {
-  const matched = RULES.filter((rule) => rule.test.test(stderr))
+  const reasons = new Set(classifyGitFailure(stderr));
+  const matched = RULES.filter((rule) => rule.reasons.some((reason) => reasons.has(reason)))
     .slice(0, MAX_HINTS)
     .map((rule) => ({ id: rule.id, ...rule.hint(ctx) }));
   return matched.length > 0 ? matched : [GENERIC];
 }
 
-export function gitNotFoundHint(): CloneHint {
+/** 導入の案内は OS で言い分ける（gitInstallGuide.ts）。 */
+export function gitNotFoundHint(platform: NodeJS.Platform = process.platform): CloneHint {
   return {
     id: 'git-not-found',
     title: 'git が見つかりません',
-    body: 'Git for Windows（https://gitforwindows.org/）をインストールしてから、このアプリを再起動してください。',
+    body: gitInstallGuide(platform).long,
     commands: [],
   };
 }

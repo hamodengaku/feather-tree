@@ -2,7 +2,7 @@ import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { buildGeometry, buildRowPage, compareWorkbooks, openWorkbook, type Workbook } from '@feathertree/excel';
 import { zlibInflater } from '../src/index.js';
-import { buildXlsx } from '../../excel/test/xlsxBuilder.js';
+import { buildXlsx } from '@feathertree/testkit/xlsx';
 
 /*
  * Excel 差分の性能（決定 33 / Phase 13 M1 の受け入れ条件。docs/01-architecture.md 12 章）。

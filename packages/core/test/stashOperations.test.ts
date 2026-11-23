@@ -1,9 +1,8 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRepo, GIT_PATH, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
 import {
   CommandLog,
   DEFAULT_SETTINGS,
@@ -13,32 +12,19 @@ import {
   validateStashMessage,
 } from '../src/index.js';
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-stash-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
 const LF = String.fromCharCode(10);
 const US = String.fromCharCode(0x1f);
 
-function git(cwd: string, args: readonly string[]): Promise<void> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true, stdio: 'ignore' });
-    child.on('error', rej);
-    child.on('close', (code) => (code === 0 ? res() : rej(new Error(`git failed: ${String(code)}`))));
-  });
-}
-
 describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)', () => {
+  let repo: TestRepo;
   let dir: string;
   let manager: SessionManager;
   /** 実行された git を数えるため（「揃え直しの git を打たない」の検証）。 */
   let commandLog: CommandLog;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
+    repo = await createRepo({ suite: 'core-stash-tests' });
+    dir = repo.dir;
 
     commandLog = new CommandLog();
     manager = new SessionManager({
@@ -50,7 +36,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+    await repo.cleanup();
   });
 
   async function write(rel: string, content: string): Promise<void> {
@@ -63,8 +49,8 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
   async function open(): Promise<{ session: Awaited<ReturnType<SessionManager['open']>>; ops: SessionOperations }> {
     await write('a.txt', ['1', '2', '3', '4', '5', '6', '7', '8'].join(LF) + LF);
     await write('b.txt', 'b' + LF);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
 
     const session = await manager.open(dir);
     return { session, ops: new SessionOperations(session) };
@@ -74,20 +60,22 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     const { session, ops } = await open();
 
     await write('a.txt', ['1', 'STAGED', '3', '4', '5', '6', '7', '8'].join(LF) + LF);
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     // ステージ後に隣の行を編集（--staged だった頃は Cannot remove worktree changes になった形）
     await write('a.txt', ['1', 'STAGED', 'NEAR', '4', '5', '6', '7', '8'].join(LF) + LF);
     await write('b.txt', 'b の未ステージ変更' + LF);
     await write('loose.txt', '未追跡' + LF);
     await session.refreshStatus();
 
-    const before = session.statusSeq;
+    const before = session.revisions;
     const outcome = await ops.saveStash('退避のメモ');
 
     expect(outcome.stashes).toHaveLength(1);
     expect(outcome.stashes[0]?.message).toContain('退避のメモ');
     // status は必ず取り直す（対応表の例外「#27 → #2 → #28」）
-    expect(outcome.statusSeq).toBeGreaterThan(before);
+    expect(outcome.revs.status).toBeGreaterThan(before.status);
+    // 一覧は中身を main が持たないので、古くなったことだけを世代で伝える
+    expect(outcome.revs.stashes).toBeGreaterThan(before.stashes);
 
     // すべて作業ツリーから消える
     expect(session.getStatusSummary().counts.total).toBe(0);
@@ -102,14 +90,14 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
    */
   it('失敗しても status は取り直す', async () => {
     await write('a.txt', 'まだコミットしていない' + LF);
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     const session = await manager.open(dir);
     const ops = new SessionOperations(session);
 
-    const before = session.statusSeq;
+    const before = session.revisions;
     await expect(ops.saveStash('初回コミット前')).rejects.toThrow();
 
-    expect(session.statusSeq).toBeGreaterThan(before);
+    expect(session.revisions.status).toBeGreaterThan(before.status);
     expect(existsSync(join(dir, 'a.txt'))).toBe(true);
   });
 
@@ -117,7 +105,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     const { session, ops } = await open();
 
     await write('a.txt', ['退避した内容'].join(LF) + LF);
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     await session.refreshStatus();
     const saved = await ops.saveStash('あとで戻す');
     const entry = saved.stashes[0];
@@ -138,8 +126,8 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
 
     await write('a.txt', ['1', '2', '3', '変更した'].join(LF) + LF); // 変更
     await write('new.txt', '新規' + LF); // 新規
-    await git(dir, ['rm', '-q', 'b.txt']); // 削除
-    await git(dir, ['add', '-A']);
+    await runGit(dir, ['rm', '-q', 'b.txt']); // 削除
+    await runGit(dir, ['add', '-A']);
     await session.refreshStatus();
 
     const saved = await ops.saveStash('3 種類を混ぜる');
@@ -163,14 +151,14 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     const { session, ops } = await open();
 
     await write('a.txt', '退避する' + LF);
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     await session.refreshStatus();
     const saved = await ops.saveStash('退避');
     const entry = saved.stashes[0];
 
     // 展開の前に、利用者が別のファイルを自分でステージしておく
     await write('b.txt', '自分でステージした' + LF);
-    await git(dir, ['add', 'b.txt']);
+    await runGit(dir, ['add', 'b.txt']);
     await session.refreshStatus();
 
     await ops.applyStash({ index: entry?.index ?? 0, oid: entry?.oid ?? '' }, true);
@@ -186,7 +174,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     const { session, ops } = await open();
 
     await write('a.txt', '変更だけ' + LF);
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     await session.refreshStatus();
     const saved = await ops.saveStash('変更だけ');
     const entry = saved.stashes[0];
@@ -196,7 +184,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     const labels = commandLog
       .recent(500)
       .slice(0, commandLog.recent(500).length - before)
-      .map((e) => e.args.join(' '));
+      .map((e) => logLabel(e).join(' '));
 
     // 新しくステージ済みになったものが無いので restore は打たれない
     expect(labels.some((l) => l.startsWith('restore'))).toBe(false);
@@ -207,7 +195,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
     const { session, ops } = await open();
 
     await write('a.txt', '適用して残す' + LF);
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     await session.refreshStatus();
     const saved = await ops.saveStash('残す');
     const entry = saved.stashes[0];
@@ -224,7 +212,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
 
     for (const name of ['古い', '新しい']) {
       await write('a.txt', name + LF);
-      await git(dir, ['add', 'a.txt']);
+      await runGit(dir, ['add', 'a.txt']);
       await session.refreshStatus();
       await ops.saveStash(name);
     }
@@ -251,7 +239,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
 
       for (const name of ['古い', '新しい']) {
         await write('a.txt', name + LF);
-        await git(dir, ['add', 'a.txt']);
+        await runGit(dir, ['add', 'a.txt']);
         await session.refreshStatus();
         await ops.saveStash(name);
       }
@@ -261,7 +249,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
       expect(target?.message).toContain('古い');
 
       // 表示してから、別の経路（ターミナル）で 0 番が落ちて番号がずれた
-      await git(dir, ['stash', 'drop', 'stash@{0}']);
+      await runGit(dir, ['stash', 'drop', 'stash@{0}']);
 
       await expect(
         ops.dropStash({ index: target?.index ?? 1, oid: target?.oid ?? '' }),
@@ -295,7 +283,7 @@ describe('SessionOperations の stash 操作 (対応表 #27〜#31、決定 31)',
   });
 });
 
-describe('stash メッセージの検証 (policy/stashMessage.ts)', () => {
+describe('stash メッセージの検証 (domain の stashMessage.ts)', () => {
   it('前後の空白を落として通す', () => {
     expect(validateStashMessage('  退避のメモ  ')).toEqual({ ok: true, value: '退避のメモ' });
   });

@@ -1,7 +1,6 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { DIFF_EXTRA, READ_PREFIX, WRITE_PREFIX } from '../execution/gitEnvironment.js';
-import { DIFF_TIMEOUT_MS, REF_LIST_TIMEOUT_MS, runGitText } from '../execution/spawnGit.js';
+import { runGitChecked } from '../execution/checked.js';
+import { gitCommand, shortOid } from '../execution/descriptor.js';
+import { DIFF_EXTRA } from '../execution/gitEnvironment.js';
 import { parseNameStatus } from '../parsing/log.js';
 import { parseStashList } from '../parsing/stash.js';
 import { parseUnifiedDiff } from '../parsing/diff.js';
@@ -26,10 +25,86 @@ function stashRef(index: number): string {
   return 'stash@{' + String(index) + '}';
 }
 
-async function runWrite(ctx: GitContext, args: readonly string[], label: readonly string[]): Promise<void> {
-  const { exit } = await runGitText(commandFor(ctx, args), ctx.signal);
-  if (exit.code !== 0) throw new GitCommandError(label, exit.code, exit.stderr);
-}
+/*
+ * 書き込み系（#27 / #29 / #30 / #31）はタイムアウトを付けない（区分 `none`）。
+ * 読み取り系は、一覧（#28）が reflog の件数で決まるので #3 と同じ `refs`、
+ * 1 件ぶんの中身（#45 / #46）は diff と同じ `diff`。
+ */
+
+const STASH_PUSH = gitCommand({
+  rows: [
+    {
+      id: 27,
+      title: 'stash 作成（追跡済みの変更と未追跡をすべて）',
+      command: '`stash push --include-untracked --message=<msg>`',
+    },
+  ],
+  kind: 'write',
+  timeout: 'none',
+  args: (message: string) => ['stash', 'push', '--include-untracked', `--message=${message}`],
+  label: () => ['stash', 'push', '--include-untracked'],
+});
+
+const STASH_LIST = gitCommand({
+  rows: [{ id: 28, title: 'stash 一覧', command: '`stash list --format=<下記>`' }],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'refs',
+  args: () => ['stash', 'list', `--format=${STASH_LIST_FORMAT}`],
+  label: () => ['stash', 'list'],
+});
+
+const STASH_APPLY = gitCommand({
+  rows: [
+    { id: 29, title: 'stash 適用', command: '`stash apply stash@{<n>}`' },
+    { id: 30, title: 'stash 適用して削除', command: '`stash pop stash@{<n>}`' },
+  ],
+  kind: 'write',
+  timeout: 'none',
+  args: (index: number, drop: boolean) => ['stash', drop ? 'pop' : 'apply', stashRef(index)],
+  label: (_index: number, drop: boolean) => ['stash', drop ? 'pop' : 'apply'],
+});
+
+const STASH_DROP = gitCommand({
+  rows: [{ id: 31, title: 'stash 破棄', command: '`stash drop stash@{<n>}`', confirm: '要' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (index: number) => ['stash', 'drop', stashRef(index)],
+  label: () => ['stash', 'drop'],
+});
+
+const STASH_SHOW = gitCommand({
+  rows: [{ id: 45, title: 'stash の変更ファイル一覧', command: '`stash show --include-untracked --name-status -z <oid>`' }],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (oid: string) => ['stash', 'show', '--include-untracked', '--name-status', '-z', oid],
+  label: (oid: string) => ['stash', 'show', shortOid(oid)],
+});
+
+const STASH_DIFF = gitCommand({
+  rows: [
+    {
+      id: 46,
+      title: 'stash 内の 1 ファイルの diff',
+      command:
+        '`diff --no-color --no-ext-diff --unified=<n> <oid>^ <oid> -- <path>`（未追跡だけの場合は `<oid>^3`）',
+    },
+  ],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (oid: string, path: string, contextLines: number, fromUntracked: boolean) => [
+    'diff',
+    ...DIFF_EXTRA,
+    `--unified=${contextLines}`,
+    `${oid}^`,
+    fromUntracked ? `${oid}^3` : oid,
+    '--',
+    path,
+  ],
+  label: (oid: string, path: string) => ['diff', shortOid(oid), path],
+});
 
 /**
  * 対応表 #27: 追跡済みの変更（ステージの有無を問わない）と未追跡ファイルを**すべて**
@@ -49,23 +124,12 @@ async function runWrite(ctx: GitContext, args: readonly string[], label: readonl
  * オプションとして解釈されない）。制御文字は core 側で弾いてある。
  */
 export async function pushStash(ctx: GitContext, message: string): Promise<void> {
-  await runWrite(
-    ctx,
-    [...WRITE_PREFIX, 'stash', 'push', '--include-untracked', `--message=${message}`],
-    ['stash', 'push', '--include-untracked'],
-  );
+  await runGitChecked(STASH_PUSH.invoke(ctx, [message]), ctx.signal);
 }
 
 /** 対応表 #28: stash の一覧。 */
 export async function listStashes(ctx: GitContext): Promise<StashEntry[]> {
-  const { exit, stdout } = await runGitText(
-    commandFor(ctx, [...READ_PREFIX, 'stash', 'list', `--format=${STASH_LIST_FORMAT}`], {
-      // reflog の件数で決まる。#3 for-each-ref と同じ性質なので同じ値
-      timeoutMs: REF_LIST_TIMEOUT_MS,
-    }),
-    ctx.signal,
-  );
-  if (exit.code !== 0) throw new GitCommandError(['stash', 'list'], exit.code, exit.stderr);
+  const { stdout } = await runGitChecked(STASH_LIST.invoke(ctx, []), ctx.signal);
   return parseStashList(stdout);
 }
 
@@ -81,13 +145,12 @@ export async function listStashes(ctx: GitContext): Promise<StashEntry[]> {
  * なることを画面に明記するほうが安全（決定 31）。
  */
 export async function applyStash(ctx: GitContext, index: number, drop: boolean): Promise<void> {
-  const sub = drop ? 'pop' : 'apply';
-  await runWrite(ctx, [...WRITE_PREFIX, 'stash', sub, stashRef(index)], ['stash', sub]);
+  await runGitChecked(STASH_APPLY.invoke(ctx, [index, drop]), ctx.signal);
 }
 
 /** 対応表 #31: stash を破棄（不可逆・確認必須）。 */
 export async function dropStash(ctx: GitContext, index: number): Promise<void> {
-  await runWrite(ctx, [...WRITE_PREFIX, 'stash', 'drop', stashRef(index)], ['stash', 'drop']);
+  await runGitChecked(STASH_DROP.invoke(ctx, [index]), ctx.signal);
 }
 
 /**
@@ -102,15 +165,7 @@ export async function dropStash(ctx: GitContext, index: number): Promise<void> {
  * 出力は `show --name-status -z`（#21）とまったく同じ形なので `parseNameStatus` を共有する。
  */
 export async function getStashFiles(ctx: GitContext, oid: string): Promise<CommitFileChange[]> {
-  const { exit, stdout } = await runGitText(
-    commandFor(
-      ctx,
-      [...READ_PREFIX, 'stash', 'show', '--include-untracked', '--name-status', '-z', oid],
-      { timeoutMs: DIFF_TIMEOUT_MS },
-    ),
-    ctx.signal,
-  );
-  if (exit.code !== 0) throw new GitCommandError(['stash', 'show'], exit.code, exit.stderr);
+  const { stdout } = await runGitChecked(STASH_SHOW.invoke(ctx, [oid]), ctx.signal);
   return parseNameStatus(stdout);
 }
 
@@ -139,24 +194,10 @@ export async function getStashFileDiff(
   path: string,
   options: StashDiffOptions = {},
 ): Promise<FileDiff | null> {
-  const target = options.fromUntracked === true ? `${oid}^3` : oid;
-  const args = [
-    ...READ_PREFIX,
-    'diff',
-    ...DIFF_EXTRA,
-    `--unified=${options.contextLines ?? 3}`,
-    `${oid}^`,
-    target,
-    '--',
-    path,
-  ];
-
-  const { exit, stdout } = await runGitText(
-    commandFor(ctx, args, { timeoutMs: DIFF_TIMEOUT_MS }),
+  const { stdout } = await runGitChecked(
+    STASH_DIFF.invoke(ctx, [oid, path, options.contextLines ?? 3, options.fromUntracked === true]),
     ctx.signal,
   );
-  if (exit.code !== 0) throw new GitCommandError(['diff'], exit.code, exit.stderr);
-
   const files = parseUnifiedDiff(
     stdout,
     options.maxLines === undefined ? {} : { maxLines: options.maxLines },

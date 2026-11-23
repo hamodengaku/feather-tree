@@ -1,6 +1,6 @@
-import { join, resolve } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { removeDir, tempDirFor } from '@feathertree/testkit';
 import type * as FsPromises from 'node:fs/promises';
 
 /*
@@ -24,15 +24,13 @@ const mockedRealpath = mockedRealpathExport as unknown as ReturnType<typeof vi.f
 
 const { assertRealPathInsideRoot, PathOutsideRootError } = await import('../src/fs/pathGuard.js');
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/pathguard-failclosed-tests');
-
 describe('assertRealPathInsideRoot（realpath が ENOENT 以外で失敗した場合は fail closed, 診断 Medium 1）', () => {
   let testDir: string;
   let root: string;
   let target: string;
 
   beforeEach(async () => {
-    testDir = join(TEST_ROOT, randomBytes(8).toString('hex'));
+    testDir = tempDirFor('pathguard-failclosed-tests');
     root = join(testDir, 'repo');
     await actualFsPromises.mkdir(root, { recursive: true });
     target = join(root, 'a.txt');
@@ -43,9 +41,7 @@ describe('assertRealPathInsideRoot（realpath が ENOENT 以外で失敗した�
 
   afterEach(async () => {
     mockedRealpath.mockReset();
-    await actualFsPromises
-      .rm(testDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-      .catch(() => undefined);
+    await removeDir(testDir);
   });
 
   it('EACCES（権限拒否）は拒否する（素通りさせない）', async () => {

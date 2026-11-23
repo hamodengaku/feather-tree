@@ -10,7 +10,10 @@
 
   interface Props {
     row: GraphRow;
-    /** 行の高さ（px）。VirtualCommitList の ROW_HEIGHT と必ず同じ値。 */
+    /**
+     * 行の高さ（px）。VirtualList がトークン `--app-metric-row-height` から読んだ値を、
+     * VirtualCommitList → CommitRow 経由でそのまま受ける（ここで数値を持たないのは、行の高さとずれないようにするため）。
+     */
     height: number;
     /** リスト全体で揃えるレーン数。行ごとに変えると丸の位置が左右にぶれる。 */
     lanes: number;

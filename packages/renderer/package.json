@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@feathertree/base-ui": "*",
-    "@feathertree/conflict-plan": "*",
+    "@feathertree/domain": "*",
     "@feathertree/ipc": "*"
   }
 }

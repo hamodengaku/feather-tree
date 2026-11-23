@@ -14,7 +14,6 @@ import {
   pushBranch,
   pushStash,
   removeUntracked,
-  resolveConflictBlock,
   stagePaths,
   switchBranch as gitSwitchBranch,
   switchToRemoteBranch as gitSwitchToRemoteBranch,
@@ -24,9 +23,19 @@ import {
   type PatchDirection,
   type StashEntry,
 } from '@feathertree/git';
-import type { DestructiveAction } from '../policy/destructiveActions.js';
-import { ConflictUnsupportedError, StaleDiffError } from './sessionErrors.js';
+import type { DestructiveAction } from '@feathertree/domain';
+import {
+  ConflictUnsupportedError,
+  NoSnapshotError,
+  NotUnmergedError,
+  StaleDiffError,
+  StaleStashError,
+  TooManyPathsError,
+} from './sessionErrors.js';
 import type { RepositorySession } from './repositorySession.js';
+import type { Revisions } from './slices.js';
+import type { ConflictTarget } from './conflict/gate.js';
+import { textConflictWrite, type ConflictSelection } from './conflict/text.js';
 import {
   MAX_EXPLICIT_PATHS,
   filterEntries,
@@ -35,12 +44,16 @@ import {
   type OperationTarget,
 } from './statusView.js';
 
-// 照合のエラーは sessionErrors.ts に置いてある（循環を避けるため）。従来どおりここからも出す
-export { ConflictUnsupportedError, StaleDiffError };
+// エラーは sessionErrors.ts に置いてある（循環を避けるため）。従来どおりここからも出す
+export { ConflictUnsupportedError, NoSnapshotError, NotUnmergedError, StaleDiffError, StaleStashError, TooManyPathsError };
 
-export interface OperationOutcome {
+/** 操作の結果に必ず載るもの。後始末（取り直し）まで済んだ時点の、断面ごとの世代。 */
+export interface RevisedOutcome {
+  readonly revs: Revisions;
+}
+
+export interface OperationOutcome extends RevisedOutcome {
   readonly affected: number;
-  readonly statusSeq: number;
 }
 
 /** renderer から届く「どの stash か」。oid は「一覧に出していたものと同じか」の指紋。 */
@@ -56,52 +69,12 @@ export interface StashSelection {
  * **取り直した一覧をそのまま返す**のは、renderer に往復をもう 1 回させないため
  * （どの操作でも一覧は必ず取り直すので、返さないと必ず 2 回目の IPC が要る）。
  */
-export interface StashOutcome {
-  readonly statusSeq: number;
+export interface StashOutcome extends RevisedOutcome {
   readonly stashes: readonly StashEntry[];
 }
 
-export class TooManyPathsError extends Error {
-  constructor(count: number) {
-    super(`明示指定できるパスは ${String(MAX_EXPLICIT_PATHS)} 件までです（指定: ${String(count)} 件）`);
-    this.name = 'TooManyPathsError';
-  }
-}
-
-export class NoSnapshotError extends Error {
-  constructor() {
-    super('変更一覧が未取得です。更新してからやり直してください。');
-    this.name = 'NoSnapshotError';
-  }
-}
-
-
-/**
- * renderer が指した stash が、いま git が持っているものと食い違っている（決定 31）。
- *
- * `StaleDiffError` と同じ思想だが、**取り違えたときの被害が段違い**なので独立させてある:
- * `stash@{n}` の n は drop / pop のたびにずれるので、一覧が古いまま `drop` を打つと
- * **別の stash が不可逆に消える**。適用の直前に #28 を打ち直し、
- * 「n 番目の oid が renderer の言う oid と同じか」を照合してから git を起動する。
- */
-export class StaleStashError extends Error {
-  constructor(
-    message = '表示中の stash 一覧が古くなっています。一覧を更新してからやり直してください。',
-  ) {
-    super(message);
-    this.name = 'StaleStashError';
-  }
-}
-
-
-/** renderer から届く「どの衝突か」。行番号と各側の行数は、表示していたものと同じかの指紋。 */
-export interface ConflictSelection {
-  readonly index: number;
-  readonly startLine: number;
-  readonly endLine: number;
-  readonly ourCount: number;
-  readonly theirCount: number;
-}
+// renderer から届く「どの衝突か」の型は、テキストの形式（conflict/text.ts）に置いてある。従来どおりここからも出す
+export type { ConflictSelection };
 
 /** renderer から届く hunk / 行の指定。header と lineCount はズレ検出用の指紋。 */
 export interface HunkSelection {
@@ -115,10 +88,13 @@ export interface HunkSelection {
 /**
  * 書き込み操作。
  *
- * 重要な設計（docs/01-architecture.md 6 章）:
+ * 重要な設計（docs/01-architecture.md 5・6 章）:
  *  - 対象は「範囲指定」で受け取り、パス一覧は**この層で**スナップショットから組み立てる。
  *    renderer が 10 万件のパス配列を送り返す必要がない。
- *  - 1 操作 = 1 git プロセス。status の再取得は操作後に 1 回だけ。
+ *  - **ここには取り直しを書かない。** どの操作もセッションの `execute` を通し、操作の後に何を取り直すかは
+ *    効果表（effects.ts）が決める。操作はセッションごとに 1 つずつ順に走る。
+ *  - 手続きの途中で最新の状態が要る操作（コミットの oid、stash の展開の揃え直し）だけが、
+ *    `execute` が渡す口（`step.refresh`）で途中の取り直しを頼む。
  */
 export class SessionOperations {
   readonly #session: RepositorySession;
@@ -136,32 +112,40 @@ export class SessionOperations {
    * （docs/02-git-command-map.md「複数プロセスを許可する例外」）。
    */
   async stage(target: OperationTarget, signal?: AbortSignal): Promise<OperationOutcome> {
-    const paths = this.#resolve(target);
-    const parts = partitionPaths(this.#snapshot(), paths);
-    const tracked = [...parts.tracked, ...parts.unmerged];
-    const untracked = parts.untracked;
-    // スナップショットに無いパス（一覧が古い）は渡さない。消えたパスが 1 つ混ざるだけで
-    // `add` は「pathspec did not match」で全体を失敗させるため
-    if (tracked.length > 0) {
-      await this.#session.track(['add', '-u'], () =>
-        stagePaths(this.#session.context(signal), tracked, { trackedOnly: true }),
-      );
-    }
-    if (untracked.length > 0) {
-      await this.#session.track(['add'], () => stagePaths(this.#session.context(signal), untracked));
-    }
-    await this.#session.refreshStatus(signal);
-    return { affected: tracked.length + untracked.length, statusSeq: this.#session.statusSeq };
+    const { value, revs } = await this.#session.execute(
+      'stage',
+      async () => {
+        const paths = this.#resolve(target);
+        const parts = partitionPaths(this.#snapshot(), paths);
+        const tracked = [...parts.tracked, ...parts.unmerged];
+        const untracked = parts.untracked;
+        // スナップショットに無いパス（一覧が古い）は渡さない。消えたパスが 1 つ混ざるだけで
+        // `add` は「pathspec did not match」で全体を失敗させるため
+        if (tracked.length > 0) {
+          await stagePaths(this.#session.context(signal), tracked, { trackedOnly: true });
+        }
+        if (untracked.length > 0) {
+          await stagePaths(this.#session.context(signal), untracked);
+        }
+        return tracked.length + untracked.length;
+      },
+      signal,
+    );
+    return { affected: value, revs };
   }
 
   /** 対応表 #6。確認不要。 */
   async unstage(target: OperationTarget, signal?: AbortSignal): Promise<OperationOutcome> {
-    const paths = this.#resolve(target);
-    await this.#session.track(['restore', '--staged'], () =>
-      unstagePaths(this.#session.context(signal), paths),
+    const { value, revs } = await this.#session.execute(
+      'unstage',
+      async () => {
+        const paths = this.#resolve(target);
+        await unstagePaths(this.#session.context(signal), paths);
+        return paths.length;
+      },
+      signal,
     );
-    await this.#session.refreshStatus(signal);
-    return { affected: paths.length, statusSeq: this.#session.statusSeq };
+    return { affected: value, revs };
   }
 
   /**
@@ -201,36 +185,38 @@ export class SessionOperations {
   ): Promise<OperationOutcome> {
     if (hunks.length === 0) throw new PatchBuildError('empty-selection');
 
-    const staged = direction === 'unstage';
-    const fresh = await this.#session.getDiffForPatch(path, staged, signal);
-    if (fresh === null) throw new StaleDiffError();
+    const { value, revs } = await this.#session.execute(
+      direction === 'stage' ? 'stageHunks' : 'unstageHunks',
+      async () => {
+        const staged = direction === 'unstage';
+        // バイトのままの写しも付けて取り直す（パッチはそこから組む。UTF-8 でないファイルの本文を壊さない）
+        const fresh = await this.#session.getDiffForPatch(path, staged, signal, { bytewise: true });
+        if (fresh === null) throw new StaleDiffError();
 
-    // git を起動する前に、そもそも hunk 単位で扱える diff かを見る。
-    // 判定は DTO の hunkStageable と同じ関数なので、UI の出し分けとずれない
-    const refusal = canBuildPatch(fresh);
-    if (refusal !== null) throw new PatchBuildError(refusal);
+        // git を起動する前に、そもそも hunk 単位で扱える diff かを見る。
+        // 判定は DTO の hunkStageable と同じ関数なので、UI の出し分けとずれない
+        const refusal = canBuildPatch(fresh);
+        if (refusal !== null) throw new PatchBuildError(refusal);
 
-    for (const request of hunks) {
-      const target = fresh.hunks[request.index];
-      // ヘッダには開始行・両側の行数・関数名が入っているので、編集されればまず変わる
-      if (
-        target === undefined ||
-        target.header !== request.header ||
-        target.lines.length !== request.lineCount
-      ) {
-        throw new StaleDiffError();
-      }
-    }
+        for (const request of hunks) {
+          const target = fresh.hunks[request.index];
+          // ヘッダには開始行・両側の行数・関数名が入っているので、編集されればまず変わる
+          if (
+            target === undefined ||
+            target.header !== request.header ||
+            target.lines.length !== request.lineCount
+          ) {
+            throw new StaleDiffError();
+          }
+        }
 
-    const contextLines = this.#session.diffContextLines;
-    const picks = hunks.map((h) => ({ index: h.index, lines: h.lines }));
-
-    const affected = await this.#session.track(['apply', '--cached'], () =>
-      applyHunks(this.#session.context(signal), fresh, picks, direction, { contextLines }),
+        const contextLines = this.#session.diffContextLines;
+        const picks = hunks.map((h) => ({ index: h.index, lines: h.lines }));
+        return applyHunks(this.#session.context(signal), fresh, picks, direction, { contextLines });
+      },
+      signal,
     );
-
-    await this.#session.refreshStatus(signal);
-    return { affected, statusSeq: this.#session.statusSeq };
+    return { affected: value, revs };
   }
 
   /**
@@ -239,50 +225,26 @@ export class SessionOperations {
    * hunk の適用（#33 / #34）と同じ手順を踏む:
    *   1. 書く直前にファイルを読み直す
    *   2. 表示していたものと同じ形か照合する（違えば StaleDiffError）
-   *   3. **読み直した側**から新しい本文を作る
+   *   3. **読み直した側**から新しい本文を作る（元の行のバイト範囲の継ぎ合わせ。文字コード・改行・BOM を保つ）
    *
    * renderer から本文を受け取らないのは hunk と同じ理由（決定「やらないこと」の
    * 「パッチ文字列を renderer で組み立てない」）。届くのは座標と指紋だけ。
    *
    * インデックスには触れないので status は変わらない。**`git status` を打ち直さない**
    * （変わらないと分かっているものを取り直すのは、決定「やらないこと」に反する）。
+   * 進むのは作業ツリーの世代だけ（効果表の `writeWorktree`）。
    *
    * @returns このファイルに残っている衝突の数。
    */
   async resolveConflict(
-    path: string,
+    target: ConflictTarget,
     selection: ConflictSelection,
     choice: ConflictChoice,
     signal?: AbortSignal,
-  ): Promise<{ readonly remaining: number }> {
-    const fresh = await this.#session.readConflict(path, signal);
-    if (fresh === null) {
-      throw new StaleDiffError('対象のファイルが作業ツリーにありません。一覧を更新してください。');
-    }
-    if (fresh.binary) throw new ConflictUnsupportedError('バイナリファイルは採用できません。');
-    if (fresh.malformed) {
-      throw new ConflictUnsupportedError(
-        'コンフリクトマーカーの対応が取れていません。外部ツールで解決してください。',
-      );
-    }
-
-    const block = fresh.blocks[selection.index];
-    // 行番号と各側の行数が一致しなければ、表示してから誰かがファイルを書き換えている
-    if (
-      block === undefined ||
-      block.startLine !== selection.startLine ||
-      block.endLine !== selection.endLine ||
-      block.ourCount !== selection.ourCount ||
-      block.theirCount !== selection.theirCount
-    ) {
-      throw new StaleDiffError(
-        '表示中のコンフリクトがファイルの現在の内容と食い違っています。差分を取り直してからやり直してください。',
-      );
-    }
-
-    await this.#session.writeConflict(path, resolveConflictBlock(fresh.lines, block, choice), signal);
-    // 消したのは 1 ブロックだけで、他のブロックの中身は動かない
-    return { remaining: fresh.blocks.length - 1 };
+  ): Promise<{ readonly remaining: number } & RevisedOutcome> {
+    // 門・読み直し・照合・バイト列での書き込み・自分の書き出しの記録は、全形式で共通の骨格（conflict/writer.ts）
+    const { value, revs } = await this.#session.writeConflict(textConflictWrite(target, selection, choice), { signal });
+    return { remaining: value.remaining, revs };
   }
 
   /**
@@ -298,47 +260,56 @@ export class SessionOperations {
    * HEAD まで戻したいときは #6（ステージから戻す）→ #7（破棄）の 2 段階を踏む。
    */
   async discard(target: OperationTarget, signal?: AbortSignal): Promise<OperationOutcome> {
-    const parts = partitionPaths(this.#snapshot(), this.#resolve(target));
-    // 未追跡は #7 に渡すと「pathspec did not match」、競合中は「path is unmerged」で
-    // **全体が**失敗する。未追跡は #9 で消し（対応表の例外「追跡済みと未追跡が混在」）、
-    // 競合中は破棄の対象にしない（解決の途中経過を黙って捨てない）。一覧に無いパスも触らない
-    const tracked = parts.tracked;
-    const untracked = parts.untracked;
-    if (tracked.length === 0 && untracked.length === 0) {
-      return { affected: 0, statusSeq: this.#session.statusSeq };
-    }
+    const { value, revs } = await this.#session.execute(
+      'discard',
+      async (step) => {
+        const parts = partitionPaths(this.#snapshot(), this.#resolve(target));
+        // 未追跡は #7 に渡すと「pathspec did not match」、競合中は「path is unmerged」で
+        // **全体が**失敗する。未追跡は #9 で消し（対応表の例外「追跡済みと未追跡が混在」）、
+        // 競合中は破棄の対象にしない（解決の途中経過を黙って捨てない）。一覧に無いパスも触らない
+        const tracked = parts.tracked;
+        const untracked = parts.untracked;
+        if (tracked.length === 0 && untracked.length === 0) {
+          step.unchanged();
+          return 0;
+        }
 
-    if (tracked.length > 0) {
-      await this.#session.track(['restore', '--worktree'], () =>
-        discardWorktree(this.#session.context(signal), tracked),
-      );
-    }
-    if (untracked.length > 0) {
-      await this.#session.track(['clean', '-f', '-d'], () =>
-        removeUntracked(this.#session.context(signal), untracked),
-      );
-    }
-
-    await this.#session.refreshStatus(signal);
-    return { affected: tracked.length + untracked.length, statusSeq: this.#session.statusSeq };
+        if (tracked.length > 0) {
+          await discardWorktree(this.#session.context(signal), tracked);
+        }
+        if (untracked.length > 0) {
+          await removeUntracked(this.#session.context(signal), untracked);
+        }
+        return tracked.length + untracked.length;
+      },
+      signal,
+    );
+    return { affected: value, revs };
   }
 
   /** 対応表 #9。**不可逆なので確認必須。** */
   async deleteUntracked(target: OperationTarget, signal?: AbortSignal): Promise<OperationOutcome> {
-    const snapshot = this.#snapshot();
-    const requested = new Set(this.#resolve(target));
-    // 未追跡以外を誤って消さないよう、この操作は未追跡エントリだけに絞る
-    const paths = filterEntries(snapshot, { group: 'untracked' })
-      .map((e) => e.path)
-      .filter((p) => requested.has(p));
+    const { value, revs } = await this.#session.execute(
+      'deleteUntracked',
+      async (step) => {
+        const snapshot = this.#snapshot();
+        const requested = new Set(this.#resolve(target));
+        // 未追跡以外を誤って消さないよう、この操作は未追跡エントリだけに絞る
+        const paths = filterEntries(snapshot, { group: 'untracked' })
+          .map((e) => e.path)
+          .filter((p) => requested.has(p));
 
-    if (paths.length === 0) return { affected: 0, statusSeq: this.#session.statusSeq };
+        if (paths.length === 0) {
+          step.unchanged();
+          return 0;
+        }
 
-    await this.#session.track(['clean', '-f', '-d'], () =>
-      removeUntracked(this.#session.context(signal), paths),
+        await removeUntracked(this.#session.context(signal), paths);
+        return paths.length;
+      },
+      signal,
     );
-    await this.#session.refreshStatus(signal);
-    return { affected: paths.length, statusSeq: this.#session.statusSeq };
+    return { affected: value, revs };
   }
 
   /** 対応表 #10 / #11。amend は確認対象。 */
@@ -346,20 +317,23 @@ export class SessionOperations {
     message: string,
     options: { readonly amend?: boolean } = {},
     signal?: AbortSignal,
-  ): Promise<{ readonly oid: string | null; readonly statusSeq: number }> {
-    const label = options.amend === true ? ['commit', '--amend'] : ['commit'];
-    const oid = await this.#session.track(label, () =>
-      gitCommit(this.#session.context(signal), message, options),
+  ): Promise<{ readonly oid: string | null } & RevisedOutcome> {
+    const { value, revs } = await this.#session.execute(
+      'commit',
+      async (step) => {
+        await gitCommit(this.#session.context(signal), message, options);
+        /*
+         * 作ったコミットの oid は、直後に取り直した status の `branch.oid` から読む。
+         * 以前はコミットの後に `rev-parse HEAD` を打っていたが、対応表では #10 は 1 プロセスで、
+         * #2 はどのみち打つので同じ値が手に入る（git が 1 本減る）。
+         * ブランチ一覧（#3）は効果表に従って、この後にセッションが取り直す。
+         */
+        await step.refresh(['status']);
+        return this.#session.snapshot?.head.oid ?? null;
+      },
+      signal,
     );
-    await this.#session.refreshStatus(signal);
-    /*
-     * ブランチ一覧も取り直す（対応表の例外「コミット後の反映: #10 → #2 → #3」）。
-     *
-     * ahead が 1 進むのがひとつ。もうひとつは **HEAD の件名の出所が #3 しかない**こと
-     * （#2 は件名を持たない）。取り直さないと、リポジトリタブに 1 つ前の件名が残る。
-     */
-    await this.#session.refreshBranches(signal);
-    return { oid, statusSeq: this.#session.statusSeq };
+    return { oid: value, revs };
   }
 
   /**
@@ -367,13 +341,13 @@ export class SessionOperations {
    * 未コミットの変更で上書きが発生する場合は git 自身が失敗させる（エラーメッセージで案内）。
    * 切替後は status のみ再取得する（docs/02-git-command-map.md「切替後の反映」）。
    */
-  async switchBranch(
-    branchName: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly statusSeq: number; readonly branchesRefreshed: boolean }> {
-    await this.#session.track(['switch'], () => gitSwitchBranch(this.#session.context(signal), branchName));
-    await this.#session.refreshStatus(signal);
-    return { statusSeq: this.#session.statusSeq, branchesRefreshed: false };
+  async switchBranch(branchName: string, signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'switchBranch',
+      () => gitSwitchBranch(this.#session.context(signal), branchName),
+      signal,
+    );
+    return { revs };
   }
 
   /**
@@ -384,16 +358,13 @@ export class SessionOperations {
    * 取り直さないとローカル側にその枝が出ず、現在位置の印もどこにも付かない
    * （対応表の例外「リモートブランチの取り出し後の反映: #47 → #2 → #3」）。
    */
-  async switchToRemoteBranch(
-    remoteBranch: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly statusSeq: number; readonly branchesRefreshed: boolean }> {
-    await this.#session.track(['switch', '--track'], () =>
-      gitSwitchToRemoteBranch(this.#session.context(signal), remoteBranch),
+  async switchToRemoteBranch(remoteBranch: string, signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'switchToRemoteBranch',
+      () => gitSwitchToRemoteBranch(this.#session.context(signal), remoteBranch),
+      signal,
     );
-    await this.#session.refreshStatus(signal);
-    await this.#session.refreshBranches(signal);
-    return { statusSeq: this.#session.statusSeq, branchesRefreshed: true };
+    return { revs };
   }
 
   /**
@@ -405,17 +376,13 @@ export class SessionOperations {
    * 出ないまま現在ブランチの印だけが消える
    * （対応表の例外「ブランチ作成（作成して切替）後の反映: #14 → #2 → #3」）。
    */
-  async createBranch(
-    name: string,
-    startPoint: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly statusSeq: number }> {
-    await this.#session.track(['switch', '-c'], () =>
-      gitCreateBranch(this.#session.context(signal), name, startPoint),
+  async createBranch(name: string, startPoint: string, signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'createBranch',
+      () => gitCreateBranch(this.#session.context(signal), name, startPoint),
+      signal,
     );
-    await this.#session.refreshStatus(signal);
-    await this.#session.refreshBranches(signal);
-    return { statusSeq: this.#session.statusSeq };
+    return { revs };
   }
 
   /**
@@ -423,22 +390,17 @@ export class SessionOperations {
    *
    * 切替・作成と違い、ブランチ一覧も取り直す。マージで HEAD が進むと
    * 一覧側の ahead/behind が実際とずれるため（docs/02-git-command-map.md「マージ後の反映」）。
-   * コンフリクトは git が exit != 0 で返し、競合ファイルは作業ツリーに残る。
+   * コンフリクトは git が exit != 0 で返し、競合ファイルは作業ツリーに残る
+   * （失敗しても status は取り直す。効果表の `mergeBranch`）。
    * 自動 abort はしない（利用者が外部ツールで解決するか、自分で abort する）。
    */
-  async mergeBranch(branchName: string, signal?: AbortSignal): Promise<{ readonly statusSeq: number }> {
-    try {
-      await this.#session.track(['merge'], () => gitMergeBranch(this.#session.context(signal), branchName));
-    } catch (err) {
-      // 競合は「作業ツリーを変えたまま失敗する」。取り直さないと、競合したファイルが
-      // どこにも出ないまま「失敗しました」とだけ言うことになる（#35 → #2）。
-      // ブランチの先端は動いていないので #3 は打たない。
-      await this.#refreshStatusQuietly(signal);
-      throw err;
-    }
-    await this.#session.refreshStatus(signal);
-    await this.#session.refreshBranches(signal);
-    return { statusSeq: this.#session.statusSeq };
+  async mergeBranch(branchName: string, signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'mergeBranch',
+      () => gitMergeBranch(this.#session.context(signal), branchName),
+      signal,
+    );
+    return { revs };
   }
 
   /**
@@ -446,19 +408,19 @@ export class SessionOperations {
    * **確認必須**（解消の途中経過とマージで入った変更が消える）。
    *
    * 作業ツリーと index がマージ前に戻るので status は取り直す（#51 → #2）。HEAD は動かないので #3 は打たない。
-   * 失敗しても（取り消せるマージが無い等）status は静かに取り直す——git が途中まで戻していることがあるため。
+   * 抱えている未マージの比較（Excel・Unity）は、status を取り直した時点で作業ツリーの世代が進むので作り直される。
    */
-  async abortMerge(signal?: AbortSignal): Promise<{ readonly statusSeq: number }> {
-    try {
-      await this.#session.track(['merge', '--abort'], () => gitAbortMerge(this.#session.context(signal)));
-    } catch (err) {
-      await this.#refreshStatusQuietly(signal);
-      throw err;
-    }
-    // マージ前に戻ったので、抱えている未マージの比較（Excel・Unity）も古い（index の段が消えた）
-    this.#session.releaseConflictViews();
-    await this.#session.refreshStatus(signal);
-    return { statusSeq: this.#session.statusSeq };
+  async abortMerge(signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'abortMerge',
+      async () => {
+        await gitAbortMerge(this.#session.context(signal));
+        // マージ前に戻ったので、「前回の自分の書き出しと同じ」の記録も意味を失う
+        this.#session.forgetOwnWrites();
+      },
+      signal,
+    );
+    return { revs };
   }
 
   /**
@@ -469,39 +431,13 @@ export class SessionOperations {
    * 作業ツリーも HEAD も動かないので **status は取り直さない**。一覧からは 1 本消えるので #3 は取り直す
    * （対応表の例外「ブランチ削除後の反映: #16 → #3」）。
    */
-  async deleteBranch(
-    branchName: string,
-    force: boolean,
-    signal?: AbortSignal,
-  ): Promise<{ readonly statusSeq: number }> {
-    await this.#session.track(['branch', force ? '-D' : '-d'], () =>
-      gitDeleteBranch(this.#session.context(signal), branchName, force),
+  async deleteBranch(branchName: string, force: boolean, signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'deleteBranch',
+      () => gitDeleteBranch(this.#session.context(signal), branchName, force),
+      signal,
     );
-    await this.#session.refreshBranches(signal);
-    return { statusSeq: this.#session.statusSeq };
-  }
-
-  /**
-   * 失敗の後始末としての status 再取得。
-   *
-   * ここで投げると**本来のエラー（競合）が握りつぶされる**ので、取り直しに失敗しても
-   * 黙って諦める（表示が古いまま残るだけで、利用者は「更新」で追いつける）。
-   */
-  async #refreshStatusQuietly(signal?: AbortSignal): Promise<void> {
-    try {
-      await this.#session.refreshStatus(signal);
-    } catch {
-      // 握りつぶす（呼び出し元が元のエラーを投げ直す）
-    }
-  }
-
-  /** #refreshStatusQuietly のブランチ一覧版。 */
-  async #refreshBranchesQuietly(signal?: AbortSignal): Promise<void> {
-    try {
-      await this.#session.refreshBranches(signal);
-    } catch {
-      // 握りつぶす（同上）
-    }
+    return { revs };
   }
 
   /*
@@ -514,48 +450,32 @@ export class SessionOperations {
    */
 
   /** 対応表 #22。作業ツリーは動かないが、追跡ブランチが動くので一覧は取り直す。 */
-  async fetch(remote: string, signal?: AbortSignal): Promise<{ readonly statusSeq: number }> {
-    await this.#session.track(['fetch', remote], () =>
-      fetchRemote(this.#session.context(signal), remote),
+  async fetch(remote: string, signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'fetch',
+      () => fetchRemote(this.#session.context(signal), remote),
+      signal,
     );
-    await this.#session.refreshStatus(signal);
-    await this.#session.refreshBranches(signal);
-    return { statusSeq: this.#session.statusSeq };
+    return { revs };
   }
 
-  /** 対応表 #23。上流が無ければ git 自身が失敗する（先回りして判定しない）。 */
-  async pull(signal?: AbortSignal): Promise<{ readonly statusSeq: number }> {
-    try {
-      await this.#session.track(['pull'], () => pullCurrent(this.#session.context(signal)));
-    } catch (err) {
-      /*
-       * pull は fetch + merge。競合で落ちたときは作業ツリーが競合状態で残り、
-       * **fetch の分だけリモート追跡ブランチも進んでいる**ので、マージと違って
-       * 一覧も取り直す（#23 → #2 → #3）。
-       */
-      await this.#refreshStatusQuietly(signal);
-      await this.#refreshBranchesQuietly(signal);
-      throw err;
-    }
-    await this.#session.refreshStatus(signal);
-    await this.#session.refreshBranches(signal);
-    return { statusSeq: this.#session.statusSeq };
+  /**
+   * 対応表 #23。上流が無ければ git 自身が失敗する（先回りして判定しない）。
+   * 競合で落ちても status と一覧は取り直す（効果表の `pull`）。
+   */
+  async pull(signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute('pull', () => pullCurrent(this.#session.context(signal)), signal);
+    return { revs };
   }
 
   /** 対応表 #24 / #25。setUpstream が真なら --set-upstream を付ける。 */
-  async push(
-    remote: string,
-    branch: string,
-    setUpstream: boolean,
-    signal?: AbortSignal,
-  ): Promise<{ readonly statusSeq: number }> {
-    const label = setUpstream ? ['push', '--set-upstream', remote, branch] : ['push', remote, branch];
-    await this.#session.track(label, () =>
-      pushBranch(this.#session.context(signal), remote, branch, setUpstream),
+  async push(remote: string, branch: string, setUpstream: boolean, signal?: AbortSignal): Promise<RevisedOutcome> {
+    const { revs } = await this.#session.execute(
+      'push',
+      () => pushBranch(this.#session.context(signal), remote, branch, setUpstream),
+      signal,
     );
-    await this.#session.refreshStatus(signal);
-    await this.#session.refreshBranches(signal);
-    return { statusSeq: this.#session.statusSeq };
+    return { revs };
   }
 
   /* ---------------------------------------------------------------- stash（決定 31） */
@@ -564,28 +484,24 @@ export class SessionOperations {
    * 対応表 #27: 追跡済みの変更と未追跡ファイルを**すべて** stash に退避する（決定 31。
    * 2026-11-01 改訂）。確認不要（退避した内容は stash に残るので不可逆ではない）。
    *
-   * **失敗しても #2 を打ち直す。** 失敗の理由を確かめる前に、画面を実際の状態へ合わせておく
-   * （`--staged` だった頃は stash だけが積まれる失敗があった。docs/02-git-command-map.md
-   * #27 の実測表 5 行目）。
-   *
+   * 失敗しても #2 は取り直す（効果表の `saveStash`。失敗の理由を確かめる前に、画面を実際の状態へ合わせておく）。
    * 失敗時の #28 は呼び出し側が打つ——例外で返る経路に一覧を載せられないため。
    *
    * メッセージの検証（制御文字・長さ）は main が済ませている前提
-   * （`policy/stashMessage.ts`。`git config` の値と同じで、ここが実質の唯一の防壁）。
+   * （domain の `stashMessage.ts`。`git config` の値と同じで、ここが実質の唯一の防壁）。
    */
   async saveStash(message: string, signal?: AbortSignal): Promise<StashOutcome> {
-    try {
-      await this.#session.track(['stash', 'push', '--include-untracked'], () =>
-        pushStash(this.#session.context(signal), message),
-      );
-    } catch (err) {
-      // 取り直しの失敗で本来の理由を隠さない（利用者が読むべきなのは git の言い分）
-      await this.#session.refreshStatus(signal).catch(() => undefined);
-      throw err;
-    }
-
-    await this.#session.refreshStatus(signal);
-    return { statusSeq: this.#session.statusSeq, stashes: await this.#session.listStashes(signal) };
+    const { value, revs } = await this.#session.execute(
+      'saveStash',
+      async (step) => {
+        await pushStash(this.#session.context(signal), message);
+        // #27 → #2 → #28 の順を保つ
+        await step.refresh(['status']);
+        return this.#session.listStashes(signal);
+      },
+      signal,
+    );
+    return { revs, stashes: value };
   }
 
   /**
@@ -593,8 +509,8 @@ export class SessionOperations {
    *
    * `drop` が真なら `pop`（展開して一覧から消す）、偽なら `apply`（展開して残す）。
    * **どちらも `--index` は付けない**（理由は決定 31 と git 層の `applyStash` のコメント）。
-   * そのうえで **`#unstageRestored` で未ステージに揃える**——素の git は新規ファイルだけを
-   * ステージ済みで戻すので、そこだけ食い違うため。
+   * そのうえで**新しくステージ済みになったパスだけを未ステージへ戻す**——素の git は新規ファイルだけを
+   * ステージ済みで戻すので、そこだけ食い違うため（下の `#unstageRestored`）。
    *
    * 展開すると作業ツリーが動くので #2 は必須。一覧が変わるのは `pop` のときだけなので、
    * `apply` では #28 を打ち直さず**照合で取った一覧をそのまま返す**
@@ -605,19 +521,24 @@ export class SessionOperations {
     drop: boolean,
     signal?: AbortSignal,
   ): Promise<StashOutcome> {
-    const verified = await this.#verifyStash(selection, signal);
-    // 揃え直す対象を決めるには、展開の**前**のステージ済み集合が要る
-    const stagedBefore = this.#stagedPaths();
+    const { value, revs } = await this.#session.execute(
+      drop ? 'popStash' : 'applyStash',
+      async (step) => {
+        const verified = await this.#verifyStash(selection, signal);
+        // 揃え直す対象を決めるには、展開の**前**のステージ済み集合が要る
+        const stagedBefore = this.#stagedPaths();
 
-    await this.#session.track(['stash', drop ? 'pop' : 'apply'], () =>
-      gitApplyStash(this.#session.context(signal), selection.index, drop),
+        await gitApplyStash(this.#session.context(signal), selection.index, drop);
+
+        // 揃え直す対象は、展開の**後**の status からしか分からない
+        await step.refresh(['status']);
+        if (await this.#unstageRestored(stagedBefore, signal)) await step.refresh(['status']);
+
+        return drop ? this.#session.listStashes(signal) : verified;
+      },
+      signal,
     );
-
-    await this.#session.refreshStatus(signal);
-    await this.#unstageRestored(stagedBefore, signal);
-
-    const stashes = drop ? await this.#session.listStashes(signal) : verified;
-    return { statusSeq: this.#session.statusSeq, stashes };
+    return { revs, stashes: value };
   }
 
   /**
@@ -634,21 +555,20 @@ export class SessionOperations {
    * 前後の差を取って、増えた分だけに絞る。
    *
    * 増えていなければ git は 1 プロセスも増えない（変更だけの stash が該当する）。
+   *
+   * @returns 戻したか（戻したなら、呼び出し側が status を取り直す）。
    */
-  async #unstageRestored(stagedBefore: ReadonlySet<string>, signal?: AbortSignal): Promise<void> {
+  async #unstageRestored(stagedBefore: ReadonlySet<string>, signal?: AbortSignal): Promise<boolean> {
     const restored = [...this.#stagedPaths()].filter((p) => !stagedBefore.has(p));
-    if (restored.length === 0) return;
-
-    await this.#session.track(['restore', '--staged'], () =>
-      unstagePaths(this.#session.context(signal), restored),
-    );
-    await this.#session.refreshStatus(signal);
+    if (restored.length === 0) return false;
+    await unstagePaths(this.#session.context(signal), restored);
+    return true;
   }
 
   /**
    * いまステージ済みのパス。
    *
-   * 判定は `targetHasStaged` と同じ（`ordinary` / `renamed` で `staged !== '.'`）。
+   * 判定は `ordinary` / `renamed` で `staged !== '.'`。
    * 未追跡・無視・未マージは「ステージ済み」の対象にしない——未追跡はそもそも index に無く、
    * 未マージは `restore --staged` の相手として意味が違う（解決は利用者の仕事。決定 30）。
    */
@@ -669,13 +589,16 @@ export class SessionOperations {
    * （取り直しても同じ status が返る）。一覧からは消えるので #28 だけ取り直す。
    */
   async dropStash(selection: StashSelection, signal?: AbortSignal): Promise<StashOutcome> {
-    await this.#verifyStash(selection, signal);
-
-    await this.#session.track(['stash', 'drop'], () =>
-      gitDropStash(this.#session.context(signal), selection.index),
+    const { value, revs } = await this.#session.execute(
+      'dropStash',
+      async () => {
+        await this.#verifyStash(selection, signal);
+        await gitDropStash(this.#session.context(signal), selection.index);
+        return this.#session.listStashes(signal);
+      },
+      signal,
     );
-
-    return { statusSeq: this.#session.statusSeq, stashes: await this.#session.listStashes(signal) };
+    return { revs, stashes: value };
   }
 
   /**
@@ -704,9 +627,7 @@ export class SessionOperations {
 
   /**
    * この操作に必要な確認の種類。null なら確認不要。
-   *
-   * 破棄の確認は 1 種類だけになった（2026-09-19、#8 の廃止に伴う）。
-   * `hasStaged` は呼び出し側の互換のために受けるだけで、**判定には使わない**。
+   * 破棄の確認は 1 種類だけ（2026-09-19、#8 の廃止に伴う）。
    */
   static confirmationFor(
     operation:
@@ -721,7 +642,7 @@ export class SessionOperations {
       | 'stashSave'
       | 'stashApply'
       | 'stashDrop',
-    context: { readonly amend?: boolean; readonly hasStaged?: boolean } = {},
+    context: { readonly amend?: boolean } = {},
   ): DestructiveAction | null {
     switch (operation) {
       case 'discard':
@@ -752,22 +673,6 @@ export class SessionOperations {
     }
   }
 
-  /**
-   * 対象にステージ済みの変更が含まれるか。
-   *
-   * @deprecated 2026-09-19 に用途が無くなった（破棄の確認文言が 1 種類になったため）。
-   * まだ `packages/main/src/handlers/service.ts` の discard ハンドラが呼んでいるので残してある。
-   * 呼び出し側を消すのは統合時。結果は `confirmationFor` の判定に影響しない。
-   */
-  targetHasStaged(target: OperationTarget): boolean {
-    const snapshot = this.#session.snapshot;
-    if (snapshot === null) return false;
-    const paths = new Set(resolveTarget(snapshot, target));
-    return snapshot.entries.some(
-      (e) => paths.has(e.path) && (e.kind === 'ordinary' || e.kind === 'renamed') && e.staged !== '.',
-    );
-  }
-
   #snapshot() {
     const snapshot = this.#session.snapshot;
     if (snapshot === null) throw new NoSnapshotError();
@@ -776,7 +681,7 @@ export class SessionOperations {
 
   #resolve(target: OperationTarget): readonly string[] {
     if (target.kind === 'paths' && target.paths.length > MAX_EXPLICIT_PATHS) {
-      throw new TooManyPathsError(target.paths.length);
+      throw new TooManyPathsError(target.paths.length, MAX_EXPLICIT_PATHS);
     }
     return resolveTarget(this.#snapshot(), target);
   }

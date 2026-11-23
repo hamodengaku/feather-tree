@@ -134,7 +134,7 @@ describe('TabActivity', () => {
     expect(a.isShown('s2')).toBe(false);
   });
 
-  it('時間をすべて 0 にすると同期的に出入りする（AppState のテストで使う）', () => {
+  it('時間をすべて 0 にすると同期的に出入りする（状態層のテストで使う）', () => {
     const a = activity({ delayMs: 0, minMs: 0, graceMs: 0 });
 
     a.begin('s1');

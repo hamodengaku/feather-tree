@@ -12,7 +12,7 @@
  * （挿入・削除をまたぐ共有数式は「親からの位置の差」で本文を作る仕組みと噛み合わない）。
  */
 
-import { cellAddress } from '../sheet/ref.js';
+import { cellAddress, parseCellRefBytes } from '../sheet/ref.js';
 import {
   CELL_BLANK,
   CELL_INLINE,
@@ -108,19 +108,14 @@ function cellAt(row: RowData | undefined, col: number): CellData | undefined {
   return row?.cells.find((c) => c.col === col);
 }
 
-/** `<c r="...">` の列（無ければ直前の列 + 1）。 */
+/**
+ * `<c r="...">` の列（無い・読めなければ直前の列 + 1）。
+ * **読み取り器（sheet/worksheet.ts）と同じ関数で読む。** 読み方がずれると、画面に出したセルと書き換えるセルが食い違う。
+ */
 function cellColumn(x: XmlScanner, fallback: number): number {
-  const ref = x.attr('r');
-  if (ref === null) return fallback;
-  let col = 0;
-  let i = 0;
-  while (i < ref.length) {
-    const c = ref.charCodeAt(i) & ~0x20;
-    if (c < 65 || c > 90) break;
-    col = col * 26 + (c - 64);
-    i += 1;
-  }
-  return i === 0 ? fallback : col - 1;
+  if (!x.attrRaw('r')) return fallback;
+  const ref = parseCellRefBytes(x.bytes, x.valueStart, x.valueEnd);
+  return ref !== null && ref.col >= 0 ? ref.col : fallback;
 }
 
 function collectRows(bytes: Uint8Array, start: number, end: number): Map<number, RowEl> {

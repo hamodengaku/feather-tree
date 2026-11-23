@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readUserIdentity, setLocalUserIdentity } from '../src/index.js';
 import type { GitContext } from '../src/index.js';
-import { createFixture, type Fixture } from './fixture.js';
+import { createRepo, type TestRepo } from '@feathertree/testkit';
 
 /*
  * 対応表 #42 〜 #44（コミット情報）。
@@ -16,12 +16,12 @@ import { createFixture, type Fixture } from './fixture.js';
  * global の位置に差し込んで再現する。
  */
 describe('コミット情報の読み書き (対応表 #42〜#44)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
   /** global の位置に差し込む設定ファイル（.tmp/ の中）。 */
   let fakeGlobal: string;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     fakeGlobal = join(fx.dir, 'fake-global-config');
     await writeFile(
       fakeGlobal,
@@ -41,7 +41,7 @@ describe('コミット情報の読み書き (対応表 #42〜#44)', () => {
   });
 
   it('ローカルに設定があれば local として返す', async () => {
-    // createFixture が local に user.name / user.email を設定している
+    // createRepo が local に user.name / user.email を設定している
     const id = await readUserIdentity(fx.ctx);
     expect(id.name).toEqual({ value: 'FeatherTree Test', scope: 'local' });
     expect(id.email).toEqual({ value: 'test@example.invalid', scope: 'local' });

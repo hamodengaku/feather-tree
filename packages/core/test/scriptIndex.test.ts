@@ -1,7 +1,7 @@
-import { randomBytes } from 'node:crypto';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { removeDir, tempDirFor } from '@feathertree/testkit';
 import { buildScriptIndex, extractGuid } from '../src/index.js';
 
 /*
@@ -11,7 +11,6 @@ import { buildScriptIndex, extractGuid } from '../src/index.js';
  * 利用者がボタンを押したときにしか走らない。
  */
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-script-index-tests');
 const LF = String.fromCharCode(10);
 
 function meta(guid: string): string {
@@ -50,14 +49,12 @@ describe('リポジトリの走査', () => {
   let dir: string;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
+    dir = tempDirFor('core-script-index-tests');
     await mkdir(dir, { recursive: true });
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
-      () => undefined,
-    );
+    await removeDir(dir);
   });
 
   async function write(rel: string, content: string): Promise<void> {

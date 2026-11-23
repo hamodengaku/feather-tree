@@ -1,17 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { blockedChoicesOf, choiceMapsOf, unresolvedCount, type ChoiceMaps, type ConflictChoices } from '@feathertree/conflict-plan';
-import type { ExcelConflictDto, ExcelResolveRequestDto, ExcelSheetConflictDto, ExcelSheetSummaryDto } from '@feathertree/ipc';
-import { AppState } from '../src/lib/appState.svelte.js';
-import { TabActivity } from '../src/lib/tabActivity.js';
+import { blockedChoicesOf, choiceMapsOf, unresolvedCount, type ChoiceMaps, type ConflictChoices } from '@feathertree/domain';
+import type { ExcelConflictDto, ExcelSheetConflictDto, ExcelSheetSummaryDto } from '@feathertree/ipc';
 import { blocksInRanges, bookRules, rangeOf, rulesFor, targetIndexOf, targetsInRanges } from '../src/lib/excelConflict.js';
 import { blockReasonText, sideLabel } from '../src/lib/excelText.js';
-import { FakeBridge, entry, installDocumentStub } from './fakeBridge.js';
-
-installDocumentStub();
+import { boot as bootShell, entry, type Booted } from './fakeApi.js';
 
 /*
  * Excel 差分モードのコンフリクト（決定 34）の renderer の責務。
- *   - シートの概要から採り方の規則（@feathertree/conflict-plan。書き込みと同じ）を作ること。規則そのものは
+ *   - シートの概要から採り方の規則（@feathertree/domain。書き込みと同じ）を作ること。規則そのものは
  *     conflict-plan のテストで確かめる
  *   - 選んだ範囲の決めるべき所・両方を採用の単位
  *   - 選択の持ち越し（比較の指紋が同じ間だけ）
@@ -113,75 +109,73 @@ describe('案内の文言', () => {
   });
 });
 
-async function boot(conflict: ExcelConflictDto): Promise<{ app: AppState; bridge: FakeBridge }> {
-  const bridge = new FakeBridge();
-  bridge.changes = [entry('data/item.xlsx', { kind: 'unmerged', staged: 'U', worktree: 'U' })];
-  bridge.excelConflict = conflict;
-  const app = new AppState(bridge.build(), { tabActivity: new TabActivity({ delayMs: 0, minMs: 0, graceMs: 0 }) });
-  await app.initialize();
-  await app.enterExcelMode();
-  await app.excel.ensure();
-  return { app, bridge };
+/** 未マージの Excel を持つタブを、Excel 差分モードで開く（入ると一覧・ビュー・シートまで取る）。 */
+async function boot(conflict: ExcelConflictDto): Promise<Booted & { excel: Booted['shell']['repo']['excel'] }> {
+  const booted = await bootShell((f) => {
+    f.repo('s1').changes = [entry('data/item.xlsx', { kind: 'unmerged', staged: 'U', worktree: 'U' })];
+    f.repo('s1').excelConflict = conflict;
+  });
+  await booted.shell.enterExcelMode();
+  return { ...booted, excel: booted.shell.repo.excel };
 }
 
 describe('Excel 差分モードの採用（決定 34）', () => {
   it('片側だけの行でセルを選んで決めると、行の指定になる', async () => {
-    const { app } = await boot(MARKERS);
-    expect(app.excel.sheet).toBe(1);
-    app.excel.pointerDown('cell', 3, 2, { shift: false, ctrl: false });
-    app.excel.chooseSelection('ours');
-    expect(app.excel.choices.rows.get('1:3')).toBe('ours');
-    expect(app.excel.choices.cells.size).toBe(0);
+    const { excel } = await boot(MARKERS);
+    expect(excel.sheet).toBe(1);
+    excel.pointerDown('cell', 3, 2, { shift: false, ctrl: false });
+    excel.chooseSelection('ours');
+    expect(excel.choices.rows.get('1:3')).toBe('ours');
+    expect(excel.choices.cells.size).toBe(0);
   });
 
   it('更新で比較の指紋が同じなら決めたものを持ち越し、変われば捨てる', async () => {
-    const { app, bridge } = await boot(MARKERS);
-    app.excel.choices.rest = 'ours';
-    await app.excel.reload();
-    expect(app.excel.choices.rest).toBe('ours');
-    bridge.excelConflict = { ...MARKERS, fingerprint: 'f2' };
-    await app.excel.reload();
-    expect(app.excel.choices.rest).toBeNull();
+    const { fake, excel } = await boot(MARKERS);
+    excel.choices.rest = 'ours';
+    await excel.reload();
+    expect(excel.choices.rest).toBe('ours');
+    fake.repo('s1').excelConflict = { ...MARKERS, fingerprint: 'f2' };
+    await excel.reload();
+    expect(excel.choices.rest).toBeNull();
   });
 
   it('ブック（段の方式）でも読み直しでは持ち越し、別のファイルに替えたら捨てる', async () => {
     const stages: ExcelConflictDto = { ...MARKERS, source: 'stages' };
-    const { app } = await boot(stages);
-    app.excel.choices.rest = 'theirs';
-    await app.excel.reload();
-    expect(app.excel.choices.rest).toBe('theirs');
-    await app.excel.loadView('data/other.xlsx');
-    expect(app.excel.view?.path).toBe('data/other.xlsx');
-    expect(app.excel.choices.rest).toBeNull();
+    const { excel } = await boot(stages);
+    excel.choices.rest = 'theirs';
+    await excel.reload();
+    expect(excel.choices.rest).toBe('theirs');
+    await excel.loadView('data/other.xlsx');
+    expect(excel.view?.path).toBe('data/other.xlsx');
+    expect(excel.choices.rest).toBeNull();
   });
 
   it('書き込みはシート・座標・側だけを、表示中のトークンと一緒に送る', async () => {
-    const { app, bridge } = await boot(MARKERS);
-    app.excel.choices.rest = 'theirs';
-    const token = app.excel.view?.token;
-    const path = app.excel.view?.path;
-    await app.resolveExcelConflict({ kind: 'cells', choices: app.excel.choices.toDto() });
-    const call = bridge.calls.find((c) => c.name === 'excelResolveConflict');
-    const req = call?.args[1] as ExcelResolveRequestDto;
-    expect(req.path).toBe(path);
-    expect(req.token).toBe(token);
-    expect(req.resolution).toEqual({ kind: 'cells', choices: { cells: [], rows: [], cols: [], rest: 'theirs', edits: [], hunks: [] } });
+    const { fake, excel } = await boot(MARKERS);
+    excel.choices.rest = 'theirs';
+    const token = excel.view?.token;
+    const path = excel.view?.path;
+    await excel.resolveConflict({ kind: 'cells', choices: excel.choices.toDto() });
+    const req = fake.inputs('excel.resolveConflict')[0];
+    expect(req?.session).toBe('s1');
+    expect(req?.path).toBe(path);
+    expect(req?.token).toBe(token);
+    expect(req?.resolution).toEqual({ kind: 'cells', choices: { cells: [], rows: [], cols: [], rest: 'theirs', edits: [], hunks: [] } });
   });
 
-  it('確認を求められたら確認ダイアログを出し、承認すると confirmed で送り直す', async () => {
+  it('確認を求められたら確認ダイアログを出し、承認すると合言葉で続きを実行する', async () => {
     const stages: ExcelConflictDto = { ...MARKERS, source: 'stages', cellResolvable: false };
-    const { app, bridge } = await boot(stages);
-    bridge.requireConfirmation = 'excelResolveConflict';
-    await app.resolveExcelConflict({ kind: 'file', side: 'theirs' });
-    expect(app.pendingConfirmation?.confirmation.action).toBe('overwrite-conflict-worktree');
-    await app.acceptConfirmation();
-    const calls = bridge.calls.filter((c) => c.name === 'excelResolveConflict');
-    expect(calls.map((c) => c.args[2])).toEqual([undefined, true]);
+    const { shell, fake, excel } = await boot(stages);
+    fake.requireConfirmation('excel.resolveConflict', 'overwrite-conflict-worktree');
+    await excel.resolveConflict({ kind: 'file', side: 'theirs' });
+    expect(shell.pendingConfirmation?.confirmation.action).toBe('overwrite-conflict-worktree');
+    await shell.acceptConfirmation();
+    expect(fake.calls.filter((c) => c.name === 'excel.resolveConflict').map((c) => c.confirmed)).toEqual([false, true]);
   });
 
   it('ドラッグ・Shift・Ctrl で範囲を選び、行番号・列番号で行・列全体を選ぶ', async () => {
-    const { app } = await boot(MARKERS);
-    const ex = app.excel;
+    const { excel } = await boot(MARKERS);
+    const ex = excel;
     ex.pointerDown('cell', 1, 0, { shift: false, ctrl: false });
     ex.pointerEnter('cell', 3, 2);
     ex.pointerUp();
@@ -202,8 +196,8 @@ describe('Excel 差分モードの採用（決定 34）', () => {
   });
 
   it('範囲の決めるべき所へ、まとめて ours / theirs を当て、個別の指定を外せる', async () => {
-    const { app } = await boot(MARKERS);
-    const ex = app.excel;
+    const { excel } = await boot(MARKERS);
+    const ex = excel;
     ex.pointerDown('col', 0, 2, { shift: false, ctrl: false });
     ex.chooseSelection('theirs');
     expect([...ex.choices.cells.keys()]).toEqual(['1:1:2']);
@@ -218,8 +212,8 @@ describe('Excel 差分モードの採用（決定 34）', () => {
   });
 
   it('1 セルだけ選んでいれば編集でき、打った値が採り方になる', async () => {
-    const { app } = await boot(MARKERS);
-    const ex = app.excel;
+    const { excel } = await boot(MARKERS);
+    const ex = excel;
     ex.pointerDown('cell', 1, 1, { shift: false, ctrl: false });
     expect(ex.editableCell).toEqual({ row: 1, col: 1 });
     ex.startEdit('new', '9');
@@ -239,8 +233,8 @@ describe('Excel 差分モードの採用（決定 34）', () => {
   });
 
   it('選んだ行で両方を採用でき、押し直すと外れ、片側を採り直しても外れる', async () => {
-    const { app } = await boot(MARKERS);
-    const ex = app.excel;
+    const { excel } = await boot(MARKERS);
+    const ex = excel;
     // 偽の橋渡し: 揃えた行 1（B・C 列）と 3（片側だけ）は別のブロック（2 は違いが無い）
     ex.pointerDown('row', 1, 0, { shift: false, ctrl: false });
     ex.pointerEnter('row', 3, 0);
@@ -259,17 +253,17 @@ describe('Excel 差分モードの採用（決定 34）', () => {
   });
 
   it('マージをキャンセルするは確認ダイアログを経て送り直す', async () => {
-    const { app, bridge } = await boot(MARKERS);
-    bridge.requireConfirmation = 'mergeAbort';
-    await app.abortMerge();
-    expect(app.pendingConfirmation?.confirmation.action).toBe('abort-merge');
-    await app.acceptConfirmation();
-    expect(bridge.calls.filter((c) => c.name === 'mergeAbort').map((c) => c.args[1])).toEqual([undefined, true]);
+    const { shell, fake } = await boot(MARKERS);
+    fake.requireConfirmation('branch.abortMerge', 'abort-merge');
+    await shell.repo.refs.abortMerge();
+    expect(shell.pendingConfirmation?.confirmation.action).toBe('abort-merge');
+    await shell.acceptConfirmation();
+    expect(fake.calls.filter((c) => c.name === 'branch.abortMerge').map((c) => c.confirmed)).toEqual([false, true]);
   });
 
   it('プレビューのセルは、値の違わないセルでも編集でき、両方を採用を外さない', async () => {
-    const { app } = await boot(MARKERS);
-    const ex = app.excel;
+    const { excel } = await boot(MARKERS);
+    const ex = excel;
     ex.pointerDown('row', 1, 0, { shift: false, ctrl: false });
     ex.chooseBothSelection('ours-theirs');
     await ex.startPreviewEdit(0, 0, 0, 'old');

@@ -1,8 +1,7 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRepo, GIT_PATH, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
 import {
   CommandLog,
   ConflictUnsupportedError,
@@ -11,7 +10,9 @@ import {
   SessionManager,
   SessionOperations,
   StaleDiffError,
+  assertConflictTarget,
   type RepositorySession,
+  type UnityView,
 } from '../src/index.js';
 
 /*
@@ -27,23 +28,7 @@ import {
  *   - index には触れない（未マージのまま）
  */
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-unity-conflict-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
 const LF = String.fromCharCode(10);
-
-function git(cwd: string, args: readonly string[]): Promise<string> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true });
-    let out = '';
-    let err = '';
-    child.stdout?.on('data', (c: Buffer) => (out += c.toString('utf8')));
-    child.stderr?.on('data', (c: Buffer) => (err += c.toString('utf8')));
-    child.on('error', rej);
-    child.on('close', (code) =>
-      code === 0 ? res(out) : rej(new Error('git failed: ' + String(code) + ' ' + args.join(' ') + ' ' + err)),
-    );
-  });
-}
 
 /** GameObject + Transform の Prefab。名前と拡大率を差し替えて「編集」を作る。 */
 function prefab(name: string, scale: string): string {
@@ -68,18 +53,14 @@ function prefab(name: string, scale: string): string {
 }
 
 describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
+  let repo: TestRepo;
   let dir: string;
   let log: CommandLog;
   let manager: SessionManager;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
-    await git(dir, ['config', 'commit.gpgsign', 'false']);
+    repo = await createRepo({ suite: 'core-unity-conflict-tests' });
+    dir = repo.dir;
     log = new CommandLog();
     manager = new SessionManager({
       gitPath: GIT_PATH,
@@ -90,23 +71,23 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+    await repo.cleanup();
   });
 
   /** base → topic（相手側）と main（自分側）で書き換えて、マージで衝突させる。null はその側で削除。 */
   async function conflict(rel: string, base: string, theirs: string | null, ours: string | null): Promise<void> {
     await writeFile(join(dir, rel), base);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'base']);
-    await git(dir, ['switch', '-c', 'topic']);
-    if (theirs === null) await git(dir, ['rm', '-q', rel]);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'base']);
+    await runGit(dir, ['switch', '-c', 'topic']);
+    if (theirs === null) await runGit(dir, ['rm', '-q', rel]);
     else await writeFile(join(dir, rel), theirs);
-    await git(dir, ['commit', '-am', 'topic']);
-    await git(dir, ['switch', 'main']);
-    if (ours === null) await git(dir, ['rm', '-q', rel]);
+    await runGit(dir, ['commit', '-am', 'topic']);
+    await runGit(dir, ['switch', 'main']);
+    if (ours === null) await runGit(dir, ['rm', '-q', rel]);
     else await writeFile(join(dir, rel), ours);
-    await git(dir, ['commit', '-am', 'main']);
-    await git(dir, ['merge', 'topic']).catch(() => undefined);
+    await runGit(dir, ['commit', '-am', 'main']);
+    await runGit(dir, ['merge', 'topic']).catch(() => undefined);
   }
 
   async function logged<T>(f: () => Promise<T>): Promise<{ value: T; args: string[] }> {
@@ -114,7 +95,20 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     const value = await f();
     const count = log.size - before;
     const added = count === 0 ? [] : log.recent(count).reverse();
-    return { value, args: added.map((e) => e.args[0] ?? '') };
+    return { value, args: added.map((e) => logLabel(e)[0] ?? '') };
+  }
+
+  /** main の窓口と同じ順で書き出す: 共通の門 → （確認）→ 骨格。思わぬ確認は落とす。 */
+  async function resolve(
+    session: RepositorySession,
+    view: UnityView,
+    choices: ReadonlyMap<string, 'ours' | 'theirs'>,
+    confirm: (action: string) => void = (action) => {
+      throw new Error('思わぬ確認: ' + action);
+    },
+  ): Promise<void> {
+    const target = await assertConflictTarget(session, view.path);
+    await session.resolveUnityConflict(target, view, choices, { confirm });
   }
 
   async function unmerged(session: RepositorySession, path: string): Promise<boolean> {
@@ -179,7 +173,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     const session = await manager.open(dir);
     const view = await session.getUnityView('P.prefab', false);
 
-    const { args } = await logged(() => session.resolveUnityConflict(view, new Map([['100', 'theirs']])));
+    const { args } = await logged(() => resolve(session, view,new Map([['100', 'theirs']])));
     // 読み直し（指紋の照合）と書き込みだけ。git は 0 プロセス
     expect(args).toEqual(['read-worktree', 'write-conflict']);
     const written = await readFile(join(dir, 'P.prefab'), 'utf8');
@@ -189,7 +183,23 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     // 書いた後はビューを作り直し、作業ツリーは「相手側と同じ」になる。前回の書き出しとして覚えている
     const again = await session.getUnityView('P.prefab', false);
     expect(again.conflict?.worktree).toBe('theirs');
-    expect(session.isOwnUnityWrite(again)).toBe(true);
+    expect(session.conflictWrites.isOwn('P.prefab', again.conflict?.fingerprint ?? '')).toBe(true);
+  });
+
+  it('上書きの確認: 手で編集した作業ツリーには確認を求め、前回の自分の書き出しなら求めない', async () => {
+    await conflict('P.prefab', prefab('Player', '1'), prefab('Hero', '2'), prefab('Avatar', '3'));
+    await writeFile(join(dir, 'P.prefab'), prefab('ByHand', '9'));
+    const session = await manager.open(dir);
+    const edited = await session.getUnityView('P.prefab', false);
+    expect(edited.conflict?.worktree).toBe('neither');
+    const asked: string[] = [];
+    await resolve(session, edited, new Map([['100', 'ours']]), (action) => asked.push(action));
+    expect(asked).toEqual(['overwrite-conflict-worktree']);
+
+    // 書いたもの（自分側と同じ）からもう一度書くときは確認しない
+    const mine = await session.getUnityView('P.prefab', false);
+    expect(mine.conflict?.worktree).toBe('ours');
+    await resolve(session, mine, new Map([['100', 'theirs']]));
   });
 
   it('書き出し: 選び残しがあれば何も書かない', async () => {
@@ -198,7 +208,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     const view = await session.getUnityView('P.prefab', false);
     const before = await readFile(join(dir, 'P.prefab'), 'utf8');
 
-    await expect(session.resolveUnityConflict(view, new Map())).rejects.toBeInstanceOf(ConflictUnsupportedError);
+    await expect(resolve(session, view,new Map())).rejects.toBeInstanceOf(ConflictUnsupportedError);
     expect(await readFile(join(dir, 'P.prefab'), 'utf8')).toBe(before);
   });
 
@@ -208,7 +218,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     const view = await session.getUnityView('P.prefab', false);
     await writeFile(join(dir, 'P.prefab'), prefab('Edited', '5'));
 
-    await expect(session.resolveUnityConflict(view, new Map([['100', 'ours']]))).rejects.toBeInstanceOf(StaleDiffError);
+    await expect(resolve(session, view,new Map([['100', 'ours']]))).rejects.toBeInstanceOf(StaleDiffError);
     expect(await readFile(join(dir, 'P.prefab'), 'utf8')).toBe(prefab('Edited', '5'));
   });
 
@@ -224,8 +234,8 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
 
   it('マージをキャンセル（#51）: マージ中でなければ git が断る', async () => {
     await writeFile(join(dir, 'P.prefab'), prefab('Player', '1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'base']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'base']);
     const session = await manager.open(dir);
     await expect(new SessionOperations(session).abortMerge()).rejects.toThrow();
   });

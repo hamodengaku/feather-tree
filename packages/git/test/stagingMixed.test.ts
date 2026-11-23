@@ -2,17 +2,17 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getStatus, stagePaths } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, type TestRepo } from '@feathertree/testkit';
 
 /**
  * 多様なステータスが混在した選択の一括ステージ（#5）。
  * 2026-09-30 の利用者報告（全件選択してステージするとエラー）の回帰テスト。
  */
 describe('混在ステータスの一括ステージ（#5）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {

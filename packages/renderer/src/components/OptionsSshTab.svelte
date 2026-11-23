@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { app } from '../lib/appState.svelte.js';
+  import { formatSshCommand } from '@feathertree/domain';
+  import { shell } from '../state/index.js';
+
+  const repo = $derived(shell.repo);
 
   /*
    * SSH 秘密鍵のパス（決定 13 の追記）。
@@ -11,36 +14,29 @@
   let editing = $state(false);
 
   /** 鍵はリポジトリごと（決定 13 の 2026-09-19 改定 2）。対象はアクティブなタブ。 */
-  const session = $derived(app.sessions.find((s) => s.id === app.activeId) ?? null);
-  const saved = $derived(app.sshKeyPath ?? '');
+  const session = $derived(shell.sessions.find((s) => s.id === shell.activeId) ?? null);
+  const saved = $derived(repo.refs.sshKeyPath ?? '');
   const value = $derived(editing ? draft : saved);
 
   /* 対象のリポジトリが変わったら打ちかけを捨てる（別のリポジトリに書いてしまわないように）。 */
   $effect(() => {
-    void app.activeId;
+    void shell.activeId;
     editing = false;
     draft = '';
   });
 
   /**
-   * 実際に git へ渡す値。core の buildSshCommand と同じ規則で組み立てる。
-   *
-   * renderer は core を参照できない層構造なので、表示用にここで組み直している。
-   * **正本は `packages/core/src/env/sshCommand.ts`**（そちらの結果が実際に git へ渡る）。
-   * ここはあくまで「何が渡るか」を見せるための写し。
+   * 実際に git へ渡す値。**main が git に渡すときと同じ関数**（domain の formatSshCommand）で組み立てる。
+   * 以前はここに引用規則の写しがあった（docs/08-refactor-plan.md 2 章 D）。
+   * ssh も鍵も引用して渡す（bare 名は渡さない。診断 1-A）。
    */
-  const quote = (path: string): string =>
-    "'" + path.split('\\').join('/').split("'").join("'\\''") + "'";
-
   const injected = $derived.by((): string | null => {
-    const ssh = app.environment?.sshPath ?? null;
-    if (saved.length === 0 || ssh === null) return null;
-    // ssh も鍵も絶対パスで引用する（bare 名は渡さない。診断 1-A）
-    return quote(ssh) + ' -i ' + quote(saved) + ' -o IdentitiesOnly=yes';
+    if (saved.length === 0) return null;
+    return formatSshCommand(shell.environment?.sshPath ?? null, saved);
   });
 
   /** 鍵は登録されているのに ssh が見つかっていない＝何も注入されない。黙って効かないので知らせる。 */
-  const sshMissing = $derived(saved.length > 0 && (app.environment?.sshPath ?? null) === null);
+  const sshMissing = $derived(saved.length > 0 && (shell.environment?.sshPath ?? null) === null);
 
   /** 公開鍵を選んでしまう取り違えはよくあるので、警告だけ出す（保存は妨げない）。 */
   const looksPublic = $derived(saved.toLowerCase().endsWith('.pub'));
@@ -49,8 +45,8 @@
     editing = false;
     const next = draft.trim();
     const value = next.length === 0 ? null : next;
-    if (value === (app.sshKeyPath ?? null)) return;
-    void app.setSshKeyPath(value);
+    if (value === (repo.refs.sshKeyPath ?? null)) return;
+    void repo.refs.setSshKeyPath(value);
   }
 
   function onKeydown(e: KeyboardEvent): void {
@@ -96,8 +92,8 @@
       onblur={commit}
       onkeydown={onKeydown}
     />
-    <button onclick={() => void app.pickSshKey()}>参照…</button>
-    <button onclick={() => void app.setSshKeyPath(null)} disabled={saved.length === 0}>
+    <button onclick={() => void repo.refs.pickSshKey()}>参照…</button>
+    <button onclick={() => void repo.refs.setSshKeyPath(null)} disabled={saved.length === 0}>
       使わない
     </button>
   </div>

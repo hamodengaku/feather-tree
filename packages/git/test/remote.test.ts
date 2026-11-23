@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   GitCommandError,
@@ -8,7 +8,7 @@ import {
   pullCurrent,
   pushBranch,
 } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, removeDir, type TestRepo } from '@feathertree/testkit';
 
 /*
  * リモート操作（対応表 #22〜#25）。
@@ -17,7 +17,7 @@ import { commitAll, createFixture, type Fixture } from './fixture.js';
  * ネットワークも認証も使わないので、この検証は環境に依存しない。
  */
 describe('リモート操作 (対応表 #22〜#25)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
   let bare: string;
   /** fx.dir の外に作ったものは fixture の cleanup では消えないので、自分で覚えて消す。 */
   let extras: string[] = [];
@@ -29,7 +29,7 @@ describe('リモート操作 (対応表 #22〜#25)', () => {
   }
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('a.txt', 'x');
     await commitAll(fx, 'init');
 
@@ -43,8 +43,7 @@ describe('リモート操作 (対応表 #22〜#25)', () => {
   afterEach(async () => {
     await fx.cleanup();
     for (const dir of extras) {
-      // rmSync はこの環境でプロセスを即死させる（CLAUDE.md）。非同期版を使う。
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+      await removeDir(dir);
     }
   });
 

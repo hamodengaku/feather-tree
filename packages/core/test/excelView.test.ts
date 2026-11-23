@@ -1,9 +1,8 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRepo, GIT_PATH, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
 import { GitCancelledError } from '@feathertree/git';
 import { DEFAULT_LIMITS, openWorkbook } from '@feathertree/excel';
 import {
@@ -16,7 +15,7 @@ import {
   zlibInflater,
   type RepositorySession,
 } from '../src/index.js';
-import { buildXlsx, type BookSpec } from '../../excel/test/xlsxBuilder.js';
+import { buildXlsx, type BookSpec } from '@feathertree/testkit/xlsx';
 
 /*
  * Excel 差分の比較の組み立て（決定 33）。実 git と本物の deflate を使う。
@@ -29,23 +28,6 @@ import { buildXlsx, type BookSpec } from '../../excel/test/xlsxBuilder.js';
  *   - キャッシュは status の世代が進むまで使い回し、Excel 以外を見たら手放す
  */
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-excel-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
-
-function git(cwd: string, args: readonly string[]): Promise<string> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true });
-    let out = '';
-    let err = '';
-    child.stdout?.on('data', (c: Buffer) => (out += c.toString('utf8')));
-    child.stderr?.on('data', (c: Buffer) => (err += c.toString('utf8')));
-    child.on('error', rej);
-    child.on('close', (code) =>
-      code === 0 ? res(out) : rej(new Error('git failed: ' + String(code) + ' ' + args.join(' ') + ' ' + err)),
-    );
-  });
-}
-
 const deflate = (d: Uint8Array): Uint8Array => deflateRawSync(d);
 const xlsx = (spec: BookSpec): Uint8Array => buildXlsx(spec, { deflate });
 const table = (price: number): BookSpec => ({
@@ -53,17 +35,14 @@ const table = (price: number): BookSpec => ({
 });
 
 describe('Excel の比較（決定 33）', () => {
+  let repo: TestRepo;
   let dir: string;
   let log: CommandLog;
   let manager: SessionManager;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
+    repo = await createRepo({ suite: 'core-excel-tests' });
+    dir = repo.dir;
     log = new CommandLog();
     manager = new SessionManager({
       gitPath: GIT_PATH,
@@ -74,7 +53,7 @@ describe('Excel の比較（決定 33）', () => {
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+    await repo.cleanup();
   });
 
   async function write(rel: string, content: Uint8Array | string): Promise<void> {
@@ -84,8 +63,8 @@ describe('Excel の比較（決定 33）', () => {
   }
 
   async function commit(message = 'c'): Promise<void> {
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', message]);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', message]);
   }
 
   /** f を実行している間に載った実行ログの先頭語。 */
@@ -95,7 +74,7 @@ describe('Excel の比較（決定 33）', () => {
     const count = log.size - before;
     // recent() は新しい順。0 件を渡すと全件になるので避ける
     const added = count === 0 ? [] : log.recent(count).reverse();
-    return { value, args: added.map((e) => e.args[0] ?? '') };
+    return { value, args: added.map((e) => logLabel(e)[0] ?? '') };
   }
 
   async function open(): Promise<RepositorySession> {
@@ -161,7 +140,7 @@ describe('Excel の比較（決定 33）', () => {
     expect(untracked.value.old.state).toBe('absent');
     expect(untracked.value.comparison.sheets[0]?.mark).toBe('added');
 
-    await git(dir, ['add', 'new.xlsx']);
+    await runGit(dir, ['add', 'new.xlsx']);
     await session.refreshStatus();
     const staged = await logged(() => session.getExcelComparison('new.xlsx'));
     expect(staged.args).toEqual(['read-worktree']);
@@ -181,7 +160,7 @@ describe('Excel の比較（決定 33）', () => {
   it('リネームは元のパスで HEAD を読む', async () => {
     await write('old.xlsx', xlsx(table(1)));
     await commit();
-    await git(dir, ['mv', 'old.xlsx', 'renamed.xlsx']);
+    await runGit(dir, ['mv', 'old.xlsx', 'renamed.xlsx']);
     const session = await open();
     const view = await session.getExcelComparison('renamed.xlsx');
     expect(view.headPath).toBe('old.xlsx');
@@ -204,9 +183,9 @@ describe('Excel の比較（決定 33）', () => {
     await commit();
     // clean は素通しにする。status が作業ツリーのファイルを見直すとき（racy git）は clean を走らせるので、
     // clean まで失敗させると、失敗させたい smudge より先に status が落ちる（並列実行で実際に落ちた）
-    await git(dir, ['config', 'filter.ftfail.clean', 'cat']);
-    await git(dir, ['config', 'filter.ftfail.smudge', 'false']);
-    await git(dir, ['config', 'filter.ftfail.required', 'true']);
+    await runGit(dir, ['config', 'filter.ftfail.clean', 'cat']);
+    await runGit(dir, ['config', 'filter.ftfail.smudge', 'false']);
+    await runGit(dir, ['config', 'filter.ftfail.required', 'true']);
     await write('.gitattributes', '*.xlsx filter=ftfail\n');
     const session = await open();
     const view = await session.getExcelComparison('a.xlsx');
@@ -280,7 +259,7 @@ describe('Excel の比較（決定 33）', () => {
     await write('legacy.xls', 'x');
     await commit();
     await write('a.xlsx', xlsx(table(2)));
-    await git(dir, ['add', 'a.xlsx']);
+    await runGit(dir, ['add', 'a.xlsx']);
     await write('a.xlsx', xlsx(table(3)));
     await write('legacy.xls', 'y');
     await write('~$a.xlsx', 'lock');

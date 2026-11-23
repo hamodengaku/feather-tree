@@ -1,6 +1,5 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { READ_PREFIX, WRITE_PREFIX } from '../execution/gitEnvironment.js';
+import { commandError, runGitChecked } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
 import { runGitText } from '../execution/spawnGit.js';
 import type { GitContext } from './context.js';
 
@@ -27,6 +26,45 @@ export interface UserIdentity {
 }
 
 const KEY_PATTERN = '^user\\.(name|email)$';
+
+/**
+ * 対応表 #42 / #43。読み取りだが、以前からタイムアウトを付けていない（区分 `none`）。
+ * 見出しはローカルか有効値かで分ける（1 回の読み取りで 2 本走ることがあり、実行ログでどちらか見分けるため）。
+ */
+const CONFIG_READ = gitCommand({
+  rows: [
+    {
+      id: 42,
+      title: 'コミット情報の読み取り（ローカル）',
+      command: '`config --local -z --get-regexp ^user\\.(name\\|email)$`',
+    },
+    {
+      id: 43,
+      title: 'コミット情報の読み取り（有効値）',
+      command: '`config -z --get-regexp ^user\\.(name\\|email)$`',
+    },
+  ],
+  kind: 'read',
+  timeout: 'none',
+  args: (local: boolean) =>
+    local
+      ? ['config', '--local', '-z', '--get-regexp', KEY_PATTERN]
+      : ['config', '-z', '--get-regexp', KEY_PATTERN],
+  label: (local: boolean) => (local ? ['config', '--local', '--get-regexp'] : ['config', '--get-regexp']),
+  // 一致が 0 件のとき git は終了コード 1 を返す。「未設定」であって失敗ではない（readScope の扱いと同じ）
+  benign: (exit) => exit.code === NO_MATCH,
+});
+
+/** `config --get-regexp` の「一致なし」の終了コード。 */
+const NO_MATCH = 1;
+
+const CONFIG_SET = gitCommand({
+  rows: [{ id: 44, title: 'コミット情報の保存（ローカル）', command: '`config --local -- user.<name\\|email> <値>`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (key: IdentityKey, value: string) => ['config', '--local', '--', 'user.' + key, value],
+  label: (key: IdentityKey) => ['config', 'user.' + key],
+});
 
 /**
  * `--get-regexp -z` の出力を読む。
@@ -57,13 +95,10 @@ function parseConfigZ(stdout: string): Map<string, string> {
  * 空の結果として扱う（実測で確認済み）。それ以外の異常だけ例外にする。
  */
 async function readScope(ctx: GitContext, local: boolean): Promise<Map<string, string>> {
-  const args = local
-    ? [...READ_PREFIX, 'config', '--local', '-z', '--get-regexp', KEY_PATTERN]
-    : [...READ_PREFIX, 'config', '-z', '--get-regexp', KEY_PATTERN];
-
-  const { exit, stdout } = await runGitText(commandFor(ctx, args), ctx.signal);
-  if (exit.code === 1) return new Map();
-  if (exit.code !== 0) throw new GitCommandError(['config', '--get-regexp'], exit.code, exit.stderr);
+  const cmd = CONFIG_READ.invoke(ctx, [local]);
+  const { exit, stdout } = await runGitText(cmd, ctx.signal);
+  if (exit.code === NO_MATCH) return new Map();
+  if (exit.code !== 0) throw commandError(cmd, exit);
   return parseConfigZ(stdout);
 }
 
@@ -107,9 +142,5 @@ export async function setLocalUserIdentity(
   key: IdentityKey,
   value: string,
 ): Promise<void> {
-  const { exit } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'config', '--local', '--', 'user.' + key, value]),
-    ctx.signal,
-  );
-  if (exit.code !== 0) throw new GitCommandError(['config', 'user.' + key], exit.code, exit.stderr);
+  await runGitChecked(CONFIG_SET.invoke(ctx, [key, value]), ctx.signal);
 }

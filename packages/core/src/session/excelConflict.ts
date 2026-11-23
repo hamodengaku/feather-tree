@@ -14,31 +14,19 @@
  */
 
 import {
-  ROW_CHANGED,
-  ROW_SAME,
   XlsxMergeError,
-  changedColumns,
   composeCsv,
   decodeCsv,
   encodeCsvField,
-  isArrayFormulaCell,
   mergeXlsx,
+  sheetConflictTargets,
   splitCsvConflict,
-  type CellData,
   type CsvRowPlan,
   type OutRow,
   type SheetComparison,
-  type SheetInspection,
   type XlsxSheetMerge,
 } from '@feathertree/excel';
-import {
-  WorktreeFileLockedError,
-  readBlobFiltered,
-  readWorktreeBytes,
-  revisionSpec,
-  writeWorktreeBytes,
-  type GitContext,
-} from '@feathertree/git';
+import { readBlobFiltered, scanConflictMarkers, type GitContext } from '@feathertree/git';
 import {
   SheetRules,
   blockedChoicesOf,
@@ -50,13 +38,16 @@ import {
   type ConflictChoices,
   type ConflictSide,
   type ConflictTargets,
-} from '@feathertree/conflict-plan';
+} from '@feathertree/domain';
 import { ConflictUnsupportedError, StaleDiffError } from './sessionErrors.js';
-import { hashOf, worktreeFingerprint, type ExcelComparison } from './excelView.js';
+import { excelOverwriteCheck, hashOf, type ExcelComparison, type ExcelConflict } from './excelView.js';
 import { zlibDeflater, zlibInflater } from './zlibInflater.js';
+import type { ConflictTarget } from './conflict/gate.js';
+import { fingerprintIdentity, type ConflictWrite } from './conflict/writer.js';
+import type { ConflictWorktree } from './conflict/worktree.js';
 
 /*
- * 採り方の型と規則は @feathertree/conflict-plan（renderer のプレビュー・未決定の数と同じもの）。
+ * 採り方の型と規則は @feathertree/domain（renderer のプレビュー・未決定の数と同じもの）。
  * ここでは core の名前で別名にして、main・テストの参照を保つ。
  */
 export type ExcelConflictSide = ConflictSide;
@@ -77,7 +68,8 @@ export type ExcelResolveRequest =
 /** 書き戻しに要るものだけ。`RepositorySession` がこれを満たす。 */
 export interface ExcelResolveSource {
   context(signal?: AbortSignal): GitContext;
-  track<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
+  /** git ではない作業（作業ツリーの直接読み書き）を実行ログに載せる包み。git の実行は観測の口が記録する。 */
+  activity<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
 }
 
 export interface CsvPlanResult {
@@ -168,77 +160,15 @@ const BLOCK_MESSAGE: Record<ExcelBlockReason, string> = {
   'unsafe-part': 'このシートは行のずらし方が分からない部品（ピボット等）を持つため、行の挿入・削除はできません。ファイル単位で採用してください。',
 };
 
-function cellOf(sheet: SheetComparison, side: 'old' | 'new', row: number, col: number): CellData | undefined {
-  if (row < 0) return undefined;
-  const data = side === 'old' ? sheet.old?.data : sheet.new?.data;
-  return data?.rows[row]?.cells.find((c) => c.col === col);
-}
-
-/** 1 シートの「決めるべき所」と「相手側を採れない所」。 */
+/**
+ * 1 シートの「決めるべき所」と「相手側を採れない所」。判定は excel 層の `sheetConflictTargets` の 1 か所
+ * （docs/07 3.2）。ここは比較と土台の部品の様子を渡すだけ。
+ */
 function targetsOfSheet(view: ExcelComparison, sheet: SheetComparison, isBook: boolean): ExcelConflictTargets {
-  const sstOld = view.comparison.old?.sst ?? [];
-  const sstNew = view.comparison.new?.sst ?? [];
-  const cells: number[] = [];
-  const rows: number[] = [];
-  const blocked: ExcelBlockedTarget[] = [];
-  const paired = sheet.old !== null && sheet.new !== null;
-  const insp: SheetInspection | undefined =
+  const inspection =
     isBook && sheet.old !== null ? view.conflict?.inspection?.get(sheet.old.name.toLowerCase()) : undefined;
-  const arrays = insp?.arrayRanges ?? [];
-  const headers = insp?.tableHeaders ?? [];
-  const unsafe = (insp?.unsafeRelations.length ?? 0) > 0;
-
-  // 揃えた行ごとの直前・直後の自分側の行（挿入点が配列数式の内側かを見る）
-  let lastOurs = -1;
-  const nextOurs = new Int32Array(sheet.oldRow.length + 1).fill(-1);
-  for (let i = sheet.oldRow.length - 1, next = -1; i >= 0; i -= 1) {
-    nextOurs[i] = next;
-    const o = sheet.oldRow[i] ?? -1;
-    if (o >= 0) next = o;
-  }
-
-  for (let i = 0; i < sheet.oldRow.length; i += 1) {
-    const o = sheet.oldRow[i] ?? -1;
-    const n = sheet.newRow[i] ?? -1;
-    const state = sheet.rowState[i] ?? ROW_SAME;
-    if (state === ROW_SAME) {
-      if (o >= 0) lastOurs = o;
-      continue;
-    }
-    if (o >= 0 && n >= 0 && state === ROW_CHANGED) {
-      for (const col of changedColumns(sheet.old?.data?.rows[o]?.cells, sstOld, sheet.new?.data?.rows[n]?.cells, sstNew)) {
-        cells.push(i, col);
-        if (!isBook) continue;
-        if (isArrayFormulaCell(cellOf(sheet, 'old', o, col)) || isArrayFormulaCell(cellOf(sheet, 'new', n, col)) ||
-            arrays.some((a) => o >= a.r1 && o <= a.r2 && col >= a.c1 && col <= a.c2)) {
-          blocked.push({ row: i, col, reason: 'array-formula' });
-        } else if (headers.some((h) => h.row === o && col >= h.c1 && col <= h.c2)) {
-          blocked.push({ row: i, col, reason: 'table-header' });
-        }
-      }
-      lastOurs = o;
-      continue;
-    }
-    // 片側にしか無い行
-    rows.push(i);
-    if (!isBook) {
-      if (o >= 0) lastOurs = o;
-      continue;
-    }
-    if (!paired) {
-      blocked.push({ row: i, col: -1, reason: 'sheet-structure' });
-    } else if (unsafe) {
-      blocked.push({ row: i, col: -1, reason: 'unsafe-part' });
-    } else if (o >= 0 && headers.some((h) => h.row === o)) {
-      blocked.push({ row: i, col: -1, reason: 'table-header' });
-    } else if (o >= 0 ? arrays.some((a) => o >= a.r1 && o <= a.r2) : arrays.some((a) => lastOurs >= a.r1 && (nextOurs[i] ?? -1) >= 0 && (nextOurs[i] ?? -1) <= a.r2)) {
-      blocked.push({ row: i, col: -1, reason: 'array-formula' });
-    }
-    if (o >= 0) lastOurs = o;
-  }
-  // 両方を採用は相手側の行の挿入になる。シートの追加・削除、行のずらし方が分からないシートでは採れない
-  const bothBlocked: BlockReason | null = !isBook ? null : !paired ? 'sheet-structure' : unsafe ? 'unsafe-part' : null;
-  return { cells, rows, blocked, bothBlocked };
+  const sst = { old: view.comparison.old?.sst ?? [], new: view.comparison.new?.sst ?? [] };
+  return sheetConflictTargets(sheet, sst, inspection, isBook);
 }
 
 const targetsCache = new WeakMap<ExcelComparison, ExcelConflictTargets[] | null>();
@@ -338,43 +268,53 @@ export function planXlsxResolution(view: ExcelComparison, choices: ExcelCellChoi
 }
 
 /**
- * 採用して作業ツリーへ書き戻す。書けたら何も返さない（呼び出し側が比較のキャッシュを捨てる）。
+ * 採用の書き戻しを、未マージの解消の共通の骨格（conflict/writer.ts）に載せる。
+ *
+ *   - 両側を読む … マーカーの方式（CSV）は読み直した作業ツリーのマーカーを解く（走査は git 層の 1 か所）。
+ *                  段の方式（ブック・マーカーの読めない CSV）は採る側の段を #49 で読み直す
+ *   - 計画する   … `planCsvResolution` / `planXlsxResolution`（行の並びは domain の planSheet）
+ *   - 組み立てる … `composeCsv`（欄のバイト列の継ぎ合わせ）/ `mergeXlsx`（土台のブックの書き換え）
  *
  * 失敗の種類:
  *   - 作業ツリー（ブックなら両側の段も）が比較を作ったときと違う → StaleDiffError（取り直してからやり直す）
  *   - 削除された側の採用・セル単位で採れないファイル・決まっていない違い・相手側を採れない所 → ConflictUnsupportedError
  */
-export async function resolveExcelConflict(
+export function excelConflictWrite(
   source: ExcelResolveSource,
+  target: ConflictTarget,
   view: ExcelComparison,
   request: ExcelResolveRequest,
   maxBytes: number,
   signal?: AbortSignal,
-): Promise<void> {
+): ConflictWrite<ConflictWorktree, void> {
   const conflict = view.conflict;
   if (conflict === null) throw new ConflictUnsupportedError('このファイルは未マージではありません。');
+  return {
+    target,
+    labels: { read: 'read-worktree', write: 'write-worktree' },
+    maxBytes,
+    overwrite: excelOverwriteCheck(view),
+    // 比較を作ってから誰か（Excel・エディタ）が書き換えていれば止める
+    seen: conflict.fingerprint,
+    staleMessage: '表示中の内容が作業ツリーのファイルと食い違っています。取り直してからやり直してください。',
+    identify: fingerprintIdentity,
+    compose: async (fresh) => ({ bytes: await composeExcel(source, view, conflict, request, fresh, maxBytes, signal), value: undefined }),
+  };
+}
+
+async function composeExcel(
+  source: ExcelResolveSource,
+  view: ExcelComparison,
+  conflict: ExcelConflict,
+  request: ExcelResolveRequest,
+  fresh: ConflictWorktree,
+  maxBytes: number,
+  signal: AbortSignal | undefined,
+): Promise<Uint8Array> {
   const ctx = source.context(signal);
   const path = view.path;
-
-  // 書く直前の照合。比較を作ってから誰か（Excel・エディタ）が書き換えていれば止める
-  const fresh = await source.track(['read-worktree', path], async () => {
-    try {
-      return await readWorktreeBytes(ctx, path, { maxBytes });
-    } catch (err) {
-      if (err instanceof WorktreeFileLockedError) return 'locked' as const;
-      throw err;
-    }
-  });
-  if (worktreeFingerprint(fresh) !== conflict.fingerprint || fresh === 'locked') {
-    throw new StaleDiffError(
-      '表示中の内容が作業ツリーのファイルと食い違っています。取り直してからやり直してください。',
-    );
-  }
-
   const readStage = async (side: ExcelConflictSide): Promise<Uint8Array> => {
-    const read = await source.track(['cat-file', revisionSpec(side) + path], () =>
-      readBlobFiltered(ctx, side, path, { maxBytes }),
-    );
+    const read = await readBlobFiltered(ctx, side, path, { maxBytes });
     if (read === null) throw new StaleDiffError();
     if (read.kind !== 'ok') throw new ConflictUnsupportedError('大きすぎるため採用できません（上限 100MB）。');
     return read.bytes;
@@ -382,8 +322,8 @@ export async function resolveExcelConflict(
 
   let bytes: Uint8Array;
   if (conflict.source === 'markers') {
-    if (fresh === null || fresh.kind !== 'ok') throw new StaleDiffError();
-    const split = splitCsvConflict(fresh.bytes);
+    if (fresh.bytes === null) throw new StaleDiffError();
+    const split = splitCsvConflict(fresh.bytes, scanConflictMarkers(fresh.bytes));
     if (split.kind !== 'split') throw new StaleDiffError();
     if (request.kind === 'file') {
       bytes = request.side === 'ours' ? split.ours : split.theirs;
@@ -435,17 +375,7 @@ export async function resolveExcelConflict(
       throw err;
     }
   }
-
-  await source.track(['write-worktree', path], async () => {
-    try {
-      await writeWorktreeBytes(ctx, path, bytes);
-    } catch (err) {
-      if (err instanceof WorktreeFileLockedError) {
-        throw new ConflictUnsupportedError('他のアプリがファイルを使用中のため書き込めません。閉じてからやり直してください。');
-      }
-      throw err;
-    }
-  });
+  return bytes;
 }
 
 /** 配列の最大値（空なら -1）。100 万行あるので展開して Math.max に渡さない。 */

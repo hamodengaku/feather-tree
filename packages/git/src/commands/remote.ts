@@ -1,7 +1,5 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { WRITE_PREFIX } from '../execution/gitEnvironment.js';
-import { runGitText } from '../execution/spawnGit.js';
+import { runGitChecked } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
 import type { GitContext } from './context.js';
 
 /*
@@ -14,7 +12,38 @@ import type { GitContext } from './context.js';
  *
  * 認証はすべて OS に委譲する（決定 13）。GIT_TERMINAL_PROMPT=0 は全実行で効いているので、
  * 資格情報が無ければハングせず異常終了し、stderr がエラー表へ写される。
+ * 通信系なのでタイムアウトは付けない（区分 `none`。人が待つと決めた操作）。
  */
+
+const FETCH = gitCommand({
+  rows: [{ id: 22, title: 'fetch', command: '`fetch --progress -- <remote>`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (remote: string) => ['fetch', '--progress', '--', remote],
+  label: (remote: string) => ['fetch', remote],
+});
+
+const PULL = gitCommand({
+  rows: [{ id: 23, title: 'pull', command: '`pull --progress`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: () => ['pull', '--progress'],
+});
+
+const PUSH = gitCommand({
+  rows: [
+    { id: 24, title: 'push', command: '`push --progress -- <remote> <branch>`' },
+    { id: 25, title: 'push（上流設定つき）', command: '`push --progress --set-upstream -- <remote> <branch>`' },
+  ],
+  kind: 'write',
+  timeout: 'none',
+  args: (remote: string, branch: string, setUpstream: boolean) =>
+    setUpstream
+      ? ['push', '--progress', '--set-upstream', '--', remote, branch]
+      : ['push', '--progress', '--', remote, branch],
+  label: (remote: string, branch: string, setUpstream: boolean) =>
+    setUpstream ? ['push', '--set-upstream', remote, branch] : ['push', remote, branch],
+});
 
 /**
  * 対応表 #22: 指定したリモートを取得する。追跡ブランチだけが動き、作業ツリーは触らない。
@@ -25,11 +54,7 @@ import type { GitContext } from './context.js';
  * （knownRemote）と多重防御にする。
  */
 export async function fetchRemote(ctx: GitContext, remote: string): Promise<void> {
-  const { exit } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'fetch', '--progress', '--', remote]),
-    ctx.signal,
-  );
-  if (exit.code !== 0) throw new GitCommandError(['fetch'], exit.code, exit.stderr);
+  await runGitChecked(FETCH.invoke(ctx, [remote]), ctx.signal);
 }
 
 /**
@@ -39,12 +64,8 @@ export async function fetchRemote(ctx: GitContext, remote: string): Promise<void
  * （上流が無ければ git 自身がそう言って失敗する。アプリ側で先回りして判定しない）。
  */
 export async function pullCurrent(ctx: GitContext): Promise<void> {
-  const { exit, stdout } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'pull', '--progress']),
-    ctx.signal,
-  );
   // merge と同じ理由で stdout も渡す。pull の stderr には fetch の進捗しか入らない
-  if (exit.code !== 0) throw new GitCommandError(['pull'], exit.code, exit.stderr, stdout);
+  await runGitChecked(PULL.invoke(ctx, []), ctx.signal, { withStdout: true });
 }
 
 /**
@@ -52,7 +73,7 @@ export async function pullCurrent(ctx: GitContext): Promise<void> {
  *
  * setUpstream が真なら #25（`--set-upstream`）。上流がまだ無いブランチに対して使い、
  * 以後 pull / push が引数なしで通るようにする。
- * 強制プッシュ（#26）はここに無い。確認ダイアログを伴うので別の関数として足すこと。
+ * 強制プッシュ（#26）はここに無い。確認ダイアログを伴うので別の記述子として足すこと。
  *
  * `remote` / `branch` の直前に `--` を置く（3-A）。fetch と同じ理由で、リモート名・ブランチ名に
  * `--receive-pack=<任意コマンド>` のような文字列が来てもオプションとして解釈させない。
@@ -64,10 +85,5 @@ export async function pushBranch(
   branch: string,
   setUpstream: boolean,
 ): Promise<void> {
-  const args = setUpstream
-    ? [...WRITE_PREFIX, 'push', '--progress', '--set-upstream', '--', remote, branch]
-    : [...WRITE_PREFIX, 'push', '--progress', '--', remote, branch];
-
-  const { exit } = await runGitText(commandFor(ctx, args), ctx.signal);
-  if (exit.code !== 0) throw new GitCommandError(['push'], exit.code, exit.stderr);
+  await runGitChecked(PUSH.invoke(ctx, [remote, branch, setUpstream]), ctx.signal);
 }

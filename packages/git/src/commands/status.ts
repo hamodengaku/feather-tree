@@ -1,7 +1,6 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { READ_PREFIX } from '../execution/gitEnvironment.js';
-import { STATUS_TIMEOUT_MS, runGitStream } from '../execution/spawnGit.js';
+import { commandError } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
+import { runGitStream } from '../execution/spawnGit.js';
 import { StatusParser } from '../parsing/statusPorcelainV2.js';
 import type { StatusSnapshot } from '../model/types.js';
 import type { GitContext } from './context.js';
@@ -20,31 +19,38 @@ export interface StatusOptions {
 }
 
 /**
+ * 対応表 #2。巨大リポジトリ（決定 10）でも誤爆しない余裕を取った上で、
+ * 何かに引っ掛かって返らなくなったときは必ず打ち切る（区分 `status`）。
+ */
+const STATUS = gitCommand({
+  rows: [
+    {
+      id: 2,
+      title: '変更一覧の取得',
+      command: '`status --porcelain=v2 -z --branch --untracked-files=all [--no-renames]`',
+    },
+  ],
+  kind: 'read',
+  timeout: 'status',
+  args: (options: StatusOptions) => [
+    'status',
+    '--porcelain=v2',
+    '-z',
+    '--branch',
+    `--untracked-files=${options.untrackedFiles ?? 'all'}`,
+    ...(options.noRenames === true ? ['--no-renames'] : []),
+  ],
+});
+
+/**
  * 対応表 #2: 変更一覧の取得。
  *
  * `--branch` を付けることで HEAD 情報と ahead/behind も同時に取れる。
  * このために別コマンドを打たない。
  */
 export async function getStatus(ctx: GitContext, options: StatusOptions = {}): Promise<StatusSnapshot> {
-  const args = [
-    ...READ_PREFIX,
-    'status',
-    '--porcelain=v2',
-    '-z',
-    '--branch',
-    `--untracked-files=${options.untrackedFiles ?? 'all'}`,
-  ];
-  if (options.noRenames === true) args.push('--no-renames');
-
-  const parser = new StatusParser();
-  const { exit, result } = await runGitStream(
-    // 巨大リポジトリ（決定 10）でも誤爆しない余裕を取った上で、
-    // 何かに引っ掛かって返らなくなったときは必ず打ち切る。
-    commandFor(ctx, args, { timeoutMs: STATUS_TIMEOUT_MS }),
-    parser,
-    ctx.signal,
-  );
-
-  if (exit.code !== 0) throw new GitCommandError(['status'], exit.code, exit.stderr);
+  const cmd = STATUS.invoke(ctx, [options]);
+  const { exit, result } = await runGitStream(cmd, new StatusParser(), ctx.signal);
+  if (exit.code !== 0) throw commandError(cmd, exit);
   return result;
 }

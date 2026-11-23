@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getCommitFileDiff, getCommitFiles, getHeadMessage, getLog } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, type TestRepo } from '@feathertree/testkit';
 
 describe('履歴 (対応表 #20 / #21 / #36)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {

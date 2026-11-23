@@ -1,10 +1,11 @@
 <script lang="ts">
   import type { CloneMode } from '@feathertree/ipc';
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import { copyText } from '../lib/clipboard.js';
   import { joinPreview } from '../lib/cloneForm.js';
   import { outcomeHeading, showsLog } from '../lib/cloneProgressView.js';
   import CloneProgressPanel from './CloneProgressPanel.svelte';
+  import Modal from './Modal.svelte';
 
   const MODE_LABEL: Record<CloneMode, string> = {
     normal: '通常',
@@ -23,18 +24,18 @@
   }
 
   async function run(): Promise<void> {
-    const request = app.cloneConfirm;
-    if (request === null || app.cloning) return;
+    const request = shell.cloneConfirm;
+    if (request === null || shell.cloning) return;
     copied = null;
     copyFailed = false;
-    await app.cloneRepository(request);
+    await shell.cloneRepository(request);
   }
 
   /** 背景を押したとき：実行前は入力へ戻る、実行中は何もしない、終わったら閉じる。 */
   function onBackdrop(): void {
-    if (app.cloning) return;
-    if (app.cloneOutcome === null) app.backToCloneForm();
-    else app.closeCloneDialog();
+    if (shell.cloning) return;
+    if (shell.cloneOutcome === null) shell.backToCloneForm();
+    else shell.closeCloneDialog();
   }
 </script>
 
@@ -48,10 +49,17 @@
   「実行」を押すとボタン行の下に進捗が伸びる。完了しても自動では閉じない
   （シャローの推奨コマンド・失敗時のヒント・生ログを読ませるため）。
 -->
-{#if app.cloneConfirm !== null}
-  {@const request = app.cloneConfirm}
-  <div class="backdrop" role="presentation" onclick={onBackdrop}></div>
-  <div class="dialog" role="dialog" aria-labelledby="clone-confirm-title" aria-busy={app.cloning}>
+{#if shell.cloneConfirm !== null}
+  {@const request = shell.cloneConfirm}
+  <!-- 進捗と結果で縦に伸びる。画面の 90% で止め、そこから先は下の領域（.lower）だけをスクロールさせる。 -->
+  <Modal
+    labelledby="clone-confirm-title"
+    busy={shell.cloning}
+    width="min(640px, 92vw)"
+    maxHeight="90vh"
+    column
+    onbackdrop={onBackdrop}
+  >
     <h2 id="clone-confirm-title">クローンの確認</h2>
 
     <dl class="summary">
@@ -64,31 +72,31 @@
     </dl>
 
     <div class="actions">
-      {#if app.cloning}
-        <button type="button" disabled={app.cancellingClone} onclick={() => void app.cancelClone()}>
-          {app.cancellingClone ? '中止しています…' : 'キャンセル'}
+      {#if shell.cloning}
+        <button type="button" disabled={shell.cancellingClone} onclick={() => void shell.cancelClone()}>
+          {shell.cancellingClone ? '中止しています…' : 'キャンセル'}
         </button>
-      {:else if app.cloneOutcome !== null}
-        {#if app.cloneOutcome.result === 'failed'}
-          <button type="button" onclick={() => app.backToCloneForm()}>戻る</button>
+      {:else if shell.cloneOutcome !== null}
+        {#if shell.cloneOutcome.result === 'failed'}
+          <button type="button" onclick={() => shell.backToCloneForm()}>戻る</button>
         {/if}
-        <button type="button" onclick={() => app.closeCloneDialog()}>閉じる</button>
+        <button type="button" onclick={() => shell.closeCloneDialog()}>閉じる</button>
       {:else}
-        <button type="button" onclick={() => app.backToCloneForm()}>戻る</button>
-        <button type="button" disabled={app.busy} onclick={() => void run()}>実行</button>
+        <button type="button" onclick={() => shell.backToCloneForm()}>戻る</button>
+        <button type="button" disabled={shell.busy} onclick={() => void run()}>実行</button>
       {/if}
     </div>
 
-    {#if app.cloning || app.cloneOutcome !== null}
+    {#if shell.cloning || shell.cloneOutcome !== null}
       <div class="lower">
-        {#if app.cloneStages !== null && app.cloneStages.length > 0}
-          <CloneProgressPanel stages={app.cloneStages} running={app.cloning} />
-        {:else if app.cloning}
+        {#if shell.cloneStages !== null && shell.cloneStages.length > 0}
+          <CloneProgressPanel stages={shell.cloneStages} running={shell.cloning} />
+        {:else if shell.cloning}
           <p class="waiting">クローンを開始しています…</p>
         {/if}
 
-        {#if app.cloneOutcome !== null}
-          {@const outcome = app.cloneOutcome}
+        {#if shell.cloneOutcome !== null}
+          {@const outcome = shell.cloneOutcome}
           <section class="outcome" aria-live="polite">
             <h3 class="heading" class:bad={outcome.result !== 'succeeded' || outcome.cancelled}>
               {outcomeHeading(outcome)}
@@ -152,35 +160,10 @@
         {/if}
       </div>
     {/if}
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--app-layer-modal-backdrop);
-    background: rgb(0 0 0 / 45%);
-  }
-
-  /* 進捗と結果で縦に伸びる。画面の 90% で止め、そこから先は下の領域だけをスクロールさせる。 */
-  .dialog {
-    position: fixed;
-    z-index: var(--app-layer-modal);
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    display: flex;
-    flex-direction: column;
-    width: min(640px, 92vw);
-    max-height: 90vh;
-    padding: 18px 20px;
-    background: var(--app-bg-surface);
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
-  }
-
   h2 {
     margin: 0 0 14px;
     font-size: 15px;

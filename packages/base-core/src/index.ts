@@ -5,8 +5,10 @@
 export { CommandLog } from './diagnostics/commandLog.js';
 export type { CommandLogEntry } from './diagnostics/commandLog.js';
 export { RefreshCoordinator } from './concurrency/refreshCoordinator.js';
+export { SerialQueue } from './concurrency/serialQueue.js';
 export { PathOutsideRootError, assertInsideRoot, assertRealPathInsideRoot } from './fs/pathGuard.js';
 export { SettingsStore } from './settings/settingsStore.js';
+export { readJsonFile, writeJsonFile } from './settings/jsonFile.js';
 export {
   boolOr,
   clampFloatOrNull,

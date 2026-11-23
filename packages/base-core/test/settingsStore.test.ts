@@ -1,22 +1,21 @@
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { removeDir, tempDirFor } from '@feathertree/testkit';
 import { SettingsStore, boolOr, clampInt, pickFrom, record, stringArray, stringOrNull } from '../src/index.js';
 
-// os.tmpdir() は使わずリポジトリ内に閉じる
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/base-core-tests');
 const created: string[] = [];
 
 async function tempDir(): Promise<string> {
-  await mkdir(TEST_ROOT, { recursive: true });
-  const dir = await mkdtemp(join(TEST_ROOT, 'store-'));
+  const dir = tempDirFor('base-core-tests');
+  await mkdir(dir, { recursive: true });
   created.push(dir);
   return dir;
 }
 
 afterEach(async () => {
   for (const dir of created.splice(0)) {
-    await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+    await removeDir(dir);
   }
 });
 

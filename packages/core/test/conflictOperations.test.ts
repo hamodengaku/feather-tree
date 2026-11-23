@@ -1,32 +1,22 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRepo, GIT_PATH, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
 import {
   CommandLog,
   ConflictUnsupportedError,
   DEFAULT_SETTINGS,
+  NotUnmergedError,
   SessionManager,
   SessionOperations,
   StaleDiffError,
+  assertConflictTarget,
   type ConflictSelection,
+  type ConflictTarget,
   type RepositorySession,
 } from '../src/index.js';
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-conflict-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
 const LF = String.fromCharCode(10);
-
-function git(cwd: string, args: readonly string[], allowFailure = false): Promise<void> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true, stdio: 'ignore' });
-    child.on('error', rej);
-    child.on('close', (code) =>
-      code === 0 || allowFailure ? res() : rej(new Error(`git failed: ${String(code)}`)),
-    );
-  });
-}
 
 /**
  * コンフリクトの採用（対応表の対象外 — **git を 1 プロセスも起動しない**）。
@@ -37,17 +27,14 @@ function git(cwd: string, args: readonly string[], allowFailure = false): Promis
  *   3. git が走らない（`status` の取り直しもしない）
  */
 describe('SessionOperations.resolveConflict', () => {
+  let repo: TestRepo;
   let dir: string;
   let manager: SessionManager;
   let commandLog: CommandLog;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
+    repo = await createRepo({ suite: 'core-conflict-tests' });
+    dir = repo.dir;
 
     commandLog = new CommandLog();
     manager = new SessionManager({
@@ -59,9 +46,7 @@ describe('SessionOperations.resolveConflict', () => {
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
-      () => undefined,
-    );
+    await repo.cleanup();
   });
 
   const write = (rel: string, content: string): Promise<void> =>
@@ -72,18 +57,21 @@ describe('SessionOperations.resolveConflict', () => {
   /** 1 箇所だけ衝突するリポジトリを作る。 */
   async function makeConflict(): Promise<RepositorySession> {
     await write('f.txt', ['a', 'b', 'c'].join(LF) + LF);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'base']);
-    await git(dir, ['switch', '-c', 'feature']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'base']);
+    await runGit(dir, ['switch', '-c', 'feature']);
     await write('f.txt', ['a', 'THEIRS', 'c'].join(LF) + LF);
-    await git(dir, ['commit', '-am', 'theirs']);
-    await git(dir, ['switch', 'main']);
+    await runGit(dir, ['commit', '-am', 'theirs']);
+    await runGit(dir, ['switch', 'main']);
     await write('f.txt', ['a', 'OURS', 'c'].join(LF) + LF);
-    await git(dir, ['commit', '-am', 'ours']);
+    await runGit(dir, ['commit', '-am', 'ours']);
     // 衝突するので exit != 0。ここでは失敗が期待値
-    await git(dir, ['merge', 'feature'], true);
+    await runGit(dir, ['merge', 'feature']).catch(() => undefined);
     return manager.open(dir);
   }
+
+  /** 共通の門（main の窓口が書き込みの前に必ず通す）。 */
+  const gate = (session: RepositorySession): Promise<ConflictTarget> => assertConflictTarget(session, 'f.txt');
 
   /** 表示側が送ってくる指定を、今のファイルの状態から組み立てる。 */
   async function selectionOf(session: RepositorySession, index = 0): Promise<ConflictSelection> {
@@ -105,21 +93,21 @@ describe('SessionOperations.resolveConflict', () => {
     const selection = await selectionOf(session);
     const before = commandLog.size;
 
-    const outcome = await ops.resolveConflict('f.txt', selection, 'ours');
+    const outcome = await ops.resolveConflict(await gate(session), selection, 'ours');
 
     expect(outcome.remaining).toBe(0);
     expect(await read('f.txt')).toBe(['a', 'OURS', 'c'].join(LF) + LF);
 
     // 記録されるのはファイルの読み書きだけ（git のサブコマンドは 1 つも無い）
     const added = commandLog.recent(20).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args[0]).sort()).toEqual(['read-conflict', 'write-conflict']);
+    expect(added.map((e) => logLabel(e)[0]).sort()).toEqual(['read-conflict', 'write-conflict']);
   });
 
   it('インデックスは未マージのまま（解決済みにするのは利用者のステージ）', async () => {
     const session = await makeConflict();
     const ops = new SessionOperations(session);
 
-    await ops.resolveConflict('f.txt', await selectionOf(session), 'theirs');
+    await ops.resolveConflict(await gate(session), await selectionOf(session), 'theirs');
 
     // status は取り直していないので、保持しているスナップショットも未マージのまま
     expect(session.getStatusSummary().counts.unmerged).toBe(1);
@@ -138,7 +126,7 @@ describe('SessionOperations.resolveConflict', () => {
     const session = await makeConflict();
     const ops = new SessionOperations(session);
 
-    await ops.resolveConflict('f.txt', await selectionOf(session), 'theirs-ours');
+    await ops.resolveConflict(await gate(session), await selectionOf(session), 'theirs-ours');
     expect(await read('f.txt')).toBe(['a', 'THEIRS', 'OURS', 'c'].join(LF) + LF);
   });
 
@@ -149,7 +137,7 @@ describe('SessionOperations.resolveConflict', () => {
     const stale: ConflictSelection = { ...selection, ourCount: selection.ourCount + 1 };
     const before = await read('f.txt');
 
-    await expect(ops.resolveConflict('f.txt', stale, 'ours')).rejects.toBeInstanceOf(StaleDiffError);
+    await expect(ops.resolveConflict(await gate(session), stale, 'ours')).rejects.toBeInstanceOf(StaleDiffError);
     expect(await read('f.txt')).toBe(before);
   });
 
@@ -162,7 +150,7 @@ describe('SessionOperations.resolveConflict', () => {
     const broken = ['<<<<<<< HEAD', 'x'].join(LF) + LF;
     await write('f.txt', broken);
 
-    await expect(ops.resolveConflict('f.txt', selection, 'ours')).rejects.toBeInstanceOf(
+    await expect(ops.resolveConflict(await gate(session), selection, 'ours')).rejects.toBeInstanceOf(
       ConflictUnsupportedError,
     );
     expect(await read('f.txt')).toBe(broken);
@@ -174,8 +162,53 @@ describe('SessionOperations.resolveConflict', () => {
     const selection = await selectionOf(session);
     await rm(join(dir, 'f.txt'));
 
-    await expect(ops.resolveConflict('f.txt', selection, 'ours')).rejects.toBeInstanceOf(
+    await expect(ops.resolveConflict(await gate(session), selection, 'ours')).rejects.toBeInstanceOf(
       StaleDiffError,
     );
+  });
+
+  it('共通の門: 未マージでないファイルは書き込みの印を出さない', async () => {
+    const session = await makeConflict();
+    await write('other.txt', 'x' + LF);
+    await expect(assertConflictTarget(session, 'other.txt')).rejects.toBeInstanceOf(NotUnmergedError);
+  });
+
+  it('Shift_JIS・CRLF・BOM のファイルで、採用の前後で選ばなかった部分のバイト列が一致する', async () => {
+    const bytes = (...parts: (string | number[])[]): Buffer =>
+      Buffer.from(parts.flatMap((p) => (typeof p === 'string' ? [...Buffer.from(p, 'latin1')] : p)));
+    const CRLF = String.fromCharCode(13) + LF;
+    const BOM = [0xef, 0xbb, 0xbf];
+    // 「表」（0x95 0x5C）・「ポ」（0x83 0x7C）・「あ」（0x82 0xA0）。UTF-8 として読めない並び
+    const HYOU = [0x95, 0x5c];
+    const PO = [0x83, 0x7c];
+    const A = [0x82, 0xa0];
+    const file = (middle: number[]): Buffer => bytes(BOM, HYOU, CRLF, 'b' + CRLF, middle, CRLF, 'd' + CRLF, PO, CRLF);
+    await writeFile(join(dir, 'f.txt'), file([0x63]));
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'base']);
+    await runGit(dir, ['switch', '-c', 'feature']);
+    await writeFile(join(dir, 'f.txt'), file([...PO, ...HYOU]));
+    await runGit(dir, ['commit', '-am', 'theirs']);
+    await runGit(dir, ['switch', 'main']);
+    await writeFile(join(dir, 'f.txt'), file(A));
+    await runGit(dir, ['commit', '-am', 'ours']);
+    await runGit(dir, ['merge', 'feature']).catch(() => undefined);
+    const session = await manager.open(dir);
+    const ops = new SessionOperations(session);
+
+    const before = await readFile(join(dir, 'f.txt'));
+    const selection = await selectionOf(session);
+    await ops.resolveConflict(await gate(session), selection, 'theirs');
+
+    const after = await readFile(join(dir, 'f.txt'));
+    // 相手側を採った結果は、相手側のファイルそのもの（BOM・CRLF・Shift_JIS がそのまま）
+    expect(Buffer.compare(after, file([...PO, ...HYOU]))).toBe(0);
+    // マーカーより前（BOM と 1〜2 行目）と後ろ（4〜5 行目）は、採用の前と同じバイト列
+    const head = bytes(BOM, HYOU, CRLF, 'b' + CRLF);
+    const tail = bytes('d' + CRLF, PO, CRLF);
+    expect(Buffer.compare(before.subarray(0, head.length), head)).toBe(0);
+    expect(Buffer.compare(after.subarray(0, head.length), head)).toBe(0);
+    expect(Buffer.compare(before.subarray(before.length - tail.length), tail)).toBe(0);
+    expect(Buffer.compare(after.subarray(after.length - tail.length), tail)).toBe(0);
   });
 });

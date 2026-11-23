@@ -15,8 +15,8 @@ import {
   type SheetData,
   type Workbook,
 } from '../src/index.js';
-import { buildXlsx, type BookSpec } from './xlsxBuilder.js';
-import { buildZip, identityInflater } from './zipBuilder.js';
+import { buildXlsx, type BookSpec } from '@feathertree/testkit/xlsx';
+import { buildZip, identityInflater } from '@feathertree/testkit/xlsx';
 
 function open(spec: BookSpec, limits = DEFAULT_LIMITS): OpenResult {
   return openWorkbook(buildXlsx(spec), identityInflater, limits);

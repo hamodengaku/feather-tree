@@ -7,8 +7,10 @@ import type { GitContext } from '../src/commands/context.js';
  * 「読み取り系にはタイムアウトが載り、書き込み系・通信系には載らない」ことの検証
  * （docs/02-git-command-map.md キャンセル・タイムアウト節）。
  *
- * 実際に git を起動すると値が観測できないので、spawnGit を差し替えて
- * 各コマンドが組み立てた GitCommand をそのまま捕まえる。
+ * タイムアウトは記述子の区分（descriptor.ts の TimeoutClass）で決まる。前半は区分そのものを
+ * 対応表の番号ごとに見る（記述子を足したら、ここに区分を書き足さないと落ちる）。
+ * 後半は区分が実際の GitCommand の timeoutMs に載ることを見る。実際に git を起動すると値が観測できないので、
+ * spawnGit を差し替えて各コマンドが組み立てた GitCommand をそのまま捕まえる。
  * 定数そのものは actual から取り直すので、値の変更はここで検出できる。
  */
 const { calls } = vi.hoisted(() => ({ calls: [] as GitCommand[] }));
@@ -42,6 +44,7 @@ const {
 
 const { getGitVersion, listRemotes, resolveRepository } = await import('../src/commands/repository.js');
 const { getStatus } = await import('../src/commands/status.js');
+const { listGitMapRows } = await import('../src/index.js');
 const { createBranch, listBranches, mergeBranch, switchBranch } = await import(
   '../src/commands/branches.js'
 );
@@ -66,6 +69,71 @@ async function capture(run: () => Promise<unknown>): Promise<GitCommand> {
   if (cmd === undefined) throw new Error('git が 1 回も呼ばれなかった');
   return cmd;
 }
+
+/** 対応表の番号ごとのタイムアウトの区分。 */
+const EXPECTED_TIMEOUT: Readonly<Record<number, string>> = {
+  1: 'quick',
+  2: 'status',
+  3: 'refs',
+  4: 'refs',
+  5: 'none',
+  6: 'none',
+  7: 'none',
+  9: 'none',
+  10: 'none',
+  11: 'none',
+  12: 'none',
+  14: 'none',
+  16: 'none',
+  18: 'diff',
+  19: 'diff',
+  20: 'diff',
+  21: 'diff',
+  22: 'none',
+  23: 'none',
+  24: 'none',
+  25: 'none',
+  27: 'none',
+  28: 'refs',
+  29: 'none',
+  30: 'none',
+  31: 'none',
+  32: 'quick',
+  33: 'none',
+  34: 'none',
+  35: 'none',
+  36: 'diff',
+  37: 'none',
+  38: 'none',
+  39: 'none',
+  40: 'none',
+  41: 'none',
+  // コミット情報の読み取りは、読み取りだが以前から上限を付けていない
+  42: 'none',
+  43: 'none',
+  44: 'none',
+  45: 'diff',
+  46: 'diff',
+  47: 'none',
+  48: 'diff',
+  49: 'diff',
+  50: 'diff',
+  51: 'none',
+  52: 'diff',
+};
+
+describe('記述子のタイムアウトの区分', () => {
+  it('対応表の番号ごとの区分が決めたとおり（足した記述子は区分を書き足すまで落ちる）', () => {
+    const actual = Object.fromEntries(listGitMapRows().map((row) => [row.id, row.timeout]));
+    expect(actual).toEqual(EXPECTED_TIMEOUT);
+  });
+
+  it('書き込み系には上限を付けない（人が待つと決めた操作を時間で切らない）', () => {
+    const writes = listGitMapRows().filter((row) => row.kind === 'write');
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.filter((row) => row.timeout !== 'none').map((row) => row.id)).toEqual([]);
+  });
+});
 
 describe('読み取り系コマンドのタイムアウト配線', () => {
   it('対応表の目安と定数が一致する', () => {
@@ -119,7 +187,7 @@ describe('読み取り系コマンドのタイムアウト配線', () => {
   });
 
   it('#32 --version にもタイムアウトが載る（起動時の無反応を防ぐ）', async () => {
-    const cmd = await capture(() => getGitVersion('git', ctx.cwd));
+    const cmd = await capture(() => getGitVersion(ctx));
     expect(cmd.args).toContain('--version');
     expect(cmd.timeoutMs).toBe(REV_PARSE_TIMEOUT_MS);
   });

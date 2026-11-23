@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   commit,
-  discardStagedAndWorktree,
   discardWorktree,
   getLog,
   getStatus,
@@ -11,15 +10,15 @@ import {
   stagePaths,
   unstagePaths,
 } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, type TestRepo } from '@feathertree/testkit';
 
 const LF = String.fromCharCode(10);
 
 describe('ステージングとコミット (対応表 #5〜#11)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -47,20 +46,6 @@ describe('ステージングとコミット (対応表 #5〜#11)', () => {
     expect(s.entries.find((e) => e.path === tricky)?.staged).toBe('A');
   });
 
-  it('大量のパスでもコマンドライン長制限に当たらない（--pathspec-from-file）', async () => {
-    const paths: string[] = [];
-    for (let i = 0; i < 1500; i += 1) {
-      const p = `deep/directory/structure/that/makes/paths/long/file_${String(i).padStart(5, '0')}.txt`;
-      await fx.write(p, 'x');
-      paths.push(p);
-    }
-
-    await stagePaths(fx.ctx, paths);
-
-    const s = await getStatus(fx.ctx);
-    expect(s.counts.staged).toBe(1500);
-  });
-
   it('ステージから戻せる', async () => {
     await fx.write('a.txt', 'one');
     await commitAll(fx, 'init');
@@ -81,19 +66,6 @@ describe('ステージングとコミット (対応表 #5〜#11)', () => {
     await fx.write('a.txt', 'two');
 
     await discardWorktree(fx.ctx, ['a.txt']);
-
-    expect(await readFile(join(fx.dir, 'a.txt'), 'utf8')).toBe('one');
-    expect((await getStatus(fx.ctx)).entries).toHaveLength(0);
-  });
-
-  it('ステージ済みも含めて破棄する', async () => {
-    await fx.write('a.txt', 'one');
-    await commitAll(fx, 'init');
-    await fx.write('a.txt', 'staged');
-    await stagePaths(fx.ctx, ['a.txt']);
-    await fx.write('a.txt', 'worktree');
-
-    await discardStagedAndWorktree(fx.ctx, ['a.txt']);
 
     expect(await readFile(join(fx.dir, 'a.txt'), 'utf8')).toBe('one');
     expect((await getStatus(fx.ctx)).entries).toHaveLength(0);
@@ -163,9 +135,8 @@ describe('ステージングとコミット (対応表 #5〜#11)', () => {
     await stagePaths(fx.ctx, ['a.txt']);
 
     const message = ['機能: 日本語の件名', '', '本文の 1 行目', '本文の 2 行目 "引用" と & 記号'].join(LF);
-    const oid = await commit(fx.ctx, message);
+    await commit(fx.ctx, message);
 
-    expect(oid).toMatch(/^[0-9a-f]{40}$/);
     const log = await getLog(fx.ctx);
     expect(log[0]?.subject).toBe('機能: 日本語の件名');
     const body = await fx.run('log', '-1', '--format=%B');

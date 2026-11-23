@@ -8,6 +8,7 @@
 
 import { DEFAULT_LIMITS, type ExcelLimits } from '../limits.js';
 import { parseRels, relsPathOf, type Relationship } from '../opc/rels.js';
+import { parseWorkbookPart, workbookPartOf } from '../opc/workbookParts.js';
 import { parseRange } from '../sheet/ref.js';
 import { XML_EOF, XML_START, XmlScanner } from '../xml/scanner.js';
 import { openZip, readZipEntry, type Inflater, type ZipArchive } from '../zip/reader.js';
@@ -47,12 +48,8 @@ export function openPackage(bytes: Uint8Array, inflate: Inflater, limits: ExcelL
     return r.data;
   };
 
-  let workbookPath = 'xl/workbook.xml';
-  const root = read('_rels/.rels');
-  if (root !== null) {
-    const office = parseRels(root, '').find((r) => r.type === 'officeDocument' && r.target !== null);
-    if (office?.target != null) workbookPath = office.target;
-  }
+  // 部品の探し方は読み取り器と同じ（opc/workbookParts.ts）
+  const workbookPath = workbookPartOf(read('_rels/.rels'));
   const wb = read(workbookPath);
   if (wb === null) return null;
   const workbookRelsPath = relsPathOf(workbookPath);
@@ -61,17 +58,12 @@ export function openPackage(bytes: Uint8Array, inflate: Inflater, limits: ExcelL
   const relById = new Map(workbookRels.map((r) => [r.id, r]));
 
   const sheets: SheetPart[] = [];
-  const x = new XmlScanner(wb);
-  for (let k = x.next(); k !== XML_EOF; k = x.next()) {
-    if (k !== XML_START || !x.nameIs('sheet')) continue;
-    const name = x.attr('name');
-    const id = x.attr('id');
-    if (name === null || id === null) continue;
-    const rel = relById.get(id);
+  for (const entry of parseWorkbookPart(wb).sheets) {
+    const rel = relById.get(entry.relId);
     if (rel?.type !== 'worksheet' || rel.target === null) continue;
     const relsPath = relsPathOf(rel.target);
     const sheetRels = read(relsPath);
-    sheets.push({ name, path: rel.target, relsPath, rels: sheetRels === null ? [] : parseRels(sheetRels, rel.target) });
+    sheets.push({ name: entry.name, path: rel.target, relsPath, rels: sheetRels === null ? [] : parseRels(sheetRels, rel.target) });
   }
 
   return {
@@ -99,6 +91,11 @@ export const ROW_SAFE_RELATIONS: ReadonlySet<string> = new Set([
   'printerSettings',
   'image',
 ]);
+
+/** 行をずらすと位置が狂う（ずらし方を知らない）関係の種類。空なら行の挿入・削除ができる。 */
+export function rowUnsafeRelations(rels: readonly Relationship[]): string[] {
+  return rels.filter((r) => !ROW_SAFE_RELATIONS.has(r.type)).map((r) => r.type);
+}
 
 export interface TableHeader {
   /** 見出しの行（0 始まり）と列の範囲。 */
@@ -130,7 +127,7 @@ export function inspectXlsx(bytes: Uint8Array, inflate: Inflater): Map<string, S
   if (pkg === null) return null;
   const out = new Map<string, SheetInspection>();
   for (const sheet of pkg.sheets) {
-    const unsafeRelations = sheet.rels.filter((r) => !ROW_SAFE_RELATIONS.has(r.type)).map((r) => r.type);
+    const unsafeRelations = rowUnsafeRelations(sheet.rels);
     const tableHeaders: TableHeader[] = [];
     for (const rel of sheet.rels) {
       if (rel.type !== 'table' || rel.target === null) continue;

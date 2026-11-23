@@ -1,25 +1,16 @@
 import type { CloneOutcomeDto, CloneStageDto, CloneStageState } from '@feathertree/ipc';
 
+import { formatCount, formatDuration } from './format.js';
+
 /*
  * クローンの進捗表示の文言（純関数）。段階の状態遷移は main（core）が持ち、ここは見せ方だけ。
  */
 
-/** 所要時間。1 分未満は「12秒」、1 時間未満は「3分04秒」、それ以上は「1時間02分」。 */
-export function formatDuration(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  const pad = (n: number): string => String(n).padStart(2, '0');
-  if (hours > 0) return String(hours) + '時間' + pad(minutes) + '分';
-  if (minutes > 0) return String(minutes) + '分' + pad(seconds) + '秒';
-  return String(seconds) + '秒';
-}
-
-/** 3 桁区切り。toLocaleString は実行環境で揺れるので自前で区切る。 */
-export function formatCount(n: number): string {
-  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-}
+/*
+ * 所要時間と 3 桁区切りの整形そのものは、ほかの表示の関数と一緒に lib/format.ts に置いてある。
+ * ここから読んでいる既存の呼び出し（テストを含む）のために、同じ名前で出し直す。
+ */
+export { formatCount, formatDuration };
 
 /** バーの中に重ねる文字（`45% ・ 12,345 / 40,000 ・ 1.20 MiB | 2.00 MiB/s`）。 */
 export function barText(stage: CloneStageDto): string {

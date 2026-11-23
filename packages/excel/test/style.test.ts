@@ -12,8 +12,8 @@ import {
   themeSlot,
   type Workbook,
 } from '../src/index.js';
-import { buildXlsx, type BookSpec } from './xlsxBuilder.js';
-import { identityInflater } from './zipBuilder.js';
+import { buildXlsx, type BookSpec } from '@feathertree/testkit/xlsx';
+import { identityInflater } from '@feathertree/testkit/xlsx';
 
 /*
  * 書式（決定 33 の M2）: 色の解決・テーマ・styles.xml・行と列の書式。
@@ -190,8 +190,8 @@ describe('ブックの書式', () => {
     const sheet = compareWorkbooks(wb, wb).sheets[0];
     if (sheet === undefined) throw new Error('sheet');
     const g = buildGeometry(sheet);
-    expect([...g.newRowStyle]).toEqual([1, -1]);
-    expect([...g.oldColStyle]).toEqual([-1]);
+    expect([...g.new.rowStyle]).toEqual([1, -1]);
+    expect([...g.old.colStyle]).toEqual([-1]);
   });
 
   it('styles.xml が無いブックは styles が null（既定の見た目）', () => {

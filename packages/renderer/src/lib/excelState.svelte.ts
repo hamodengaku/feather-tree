@@ -1,8 +1,8 @@
 /*
- * Excel 差分モード（決定 33）の renderer の状態。`AppState` が `app.excel` として 1 つ持つ。
+ * Excel 差分モード（決定 33）の表示の状態。タブごとに 1 つある（`state/excel.svelte.ts` の `ExcelStore` が土台にする）。
  *
- * appState.svelte.ts は既に大きいので分けてある。git には触れず、main の 5 チャネル
- * （excel:listFiles / getView / getSheet / getRows / getCell）を呼ぶだけ（差分モードの getRowDiff は appState 側）。
+ * git には触れず、main の 5 つの読み取り（一覧・ビュー・シート・行・セル）を呼ぶだけ。呼び方は `ExcelPort` で受けるので、
+ * 橋の形を知らない（テストは偽の口を渡す）。差分モードの行単位の比較は作業ツリーのストアが持つ。
  *
  * **古い応答を捨てる**（要件 E6）: 一覧・ビュー・シート・セルの 4 系統それぞれに世代番号を持ち、
  * 最後に投げた要求の応答だけを採る。main のキャッシュが作り直されていれば `diff-stale` が返るので、
@@ -15,12 +15,14 @@ import type {
   ExcelRowDto,
   ExcelSheetLayoutDto,
   ExcelSheetSummaryDto,
+  ExcelFileListDto,
+  ExcelRowPageDto,
   ExcelViewDto,
-  FeatherTreeBridge,
   FtErrorDto,
+  Result,
 } from '@feathertree/ipc';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import type { BothOrder, ConflictSide, TargetIndex } from '@feathertree/conflict-plan';
+import type { BothOrder, ConflictSide, TargetIndex } from '@feathertree/domain';
 import { ConflictChoices, type RowSpan } from './conflictChoices.svelte.js';
 import { blocksInRanges, rulesFor, targetIndexOf, targetsInRanges, type CellRange } from './excelConflict.js';
 import { RangeSelection, type GridSize, type PointerKind } from './rangeSelection.svelte.js';
@@ -39,22 +41,32 @@ export interface ExcelScrollRequest {
   readonly seq: number;
 }
 
+/** main の 5 つの読み取り。どのタブのものかは、口を作る側が決めている。 */
+export interface ExcelPort {
+  listFiles(): Promise<Result<ExcelFileListDto>>;
+  getView(path: string): Promise<Result<ExcelViewDto>>;
+  getSheet(token: string, sheet: number): Promise<Result<ExcelSheetLayoutDto>>;
+  getRows(token: string, sheet: number, start: number, count: number): Promise<Result<ExcelRowPageDto>>;
+  getCell(token: string, sheet: number, row: number, col: number): Promise<Result<ExcelCellDetailDto>>;
+}
+
 interface LoadViewOptions {
   /** 同じシート（添字と名前が同じもの）が残っていればそれを選び続ける（更新のとき）。 */
   readonly keepSheet?: boolean;
 }
 
 export class ExcelState {
-  readonly #ft: FeatherTreeBridge;
+  readonly #port: ExcelPort;
+  /** このタブのセッション id。タブが無ければ null（何も取りに行かない）。 */
   readonly #activeId: () => string | null;
   readonly #logError: (error: FtErrorDto, sessionId: string) => void;
 
   constructor(
-    bridge: FeatherTreeBridge,
+    port: ExcelPort,
     activeId: () => string | null,
     logError: (error: FtErrorDto, sessionId: string) => void,
   ) {
-    this.#ft = bridge;
+    this.#port = port;
     this.#activeId = activeId;
     this.#logError = logError;
   }
@@ -121,7 +133,7 @@ export class ExcelState {
     const seq = (this.#listSeq += 1);
     this.filesLoading = true;
     try {
-      const result = await this.#ft.excelListFiles(id);
+      const result = await this.#port.listFiles();
       if (seq !== this.#listSeq || id !== this.#activeId()) return;
       if (!result.ok) {
         this.error = result.error;
@@ -151,7 +163,7 @@ export class ExcelState {
 
   /**
    * モードに入る前にファイルを決めておく（差分モードで Excel を選んでいた・「Excel モードで開く」）。
-   * 取りに行くのはペインの ensure()。
+   * 取りに行くのは、モードに入ったときの状態層の読み直し（`ExcelStore.sync`）。
    */
   preselect(path: string): void {
     if (path === this.selectedPath) return;
@@ -166,7 +178,7 @@ export class ExcelState {
     const previousSheet = this.sheet;
     this.viewLoading = true;
     try {
-      const result = await this.#ft.excelGetView(id, path);
+      const result = await this.#port.getView(path);
       if (seq !== this.#viewSeq || id !== this.#activeId()) return;
       if (!result.ok) {
         // 選び直しで止められた要求（cancelled）は、利用者に見せる失敗ではない
@@ -226,7 +238,7 @@ export class ExcelState {
     }
     this.layoutLoading = true;
     try {
-      const result = await this.#ft.excelGetSheet(id, view.token, index);
+      const result = await this.#port.getSheet(view.token, index);
       if (seq !== this.#sheetSeq || id !== this.#activeId()) return;
       if (!result.ok) {
         await this.#handleFailure(result.error, id);
@@ -274,7 +286,7 @@ export class ExcelState {
     const sheetSeq = this.#sheetSeq;
     this.#inflight.add(page);
     try {
-      const result = await this.#ft.excelGetRows(id, view.token, sheet, page * ROW_PAGE, ROW_PAGE);
+      const result = await this.#port.getRows(view.token, sheet, page * ROW_PAGE, ROW_PAGE);
       if (sheetSeq !== this.#sheetSeq || id !== this.#activeId()) return;
       if (!result.ok) {
         await this.#handleFailure(result.error, id);
@@ -299,7 +311,7 @@ export class ExcelState {
     if (!keepRanges) this.#range.single(row, col);
     if (this.editing !== null && (this.editing.row !== row || this.editing.col !== col)) this.editing = null;
     const seq = (this.#cellSeq += 1);
-    const result = await this.#ft.excelGetCell(id, view.token, sheet, row, col);
+    const result = await this.#port.getCell(view.token, sheet, row, col);
     if (seq !== this.#cellSeq || id !== this.#activeId()) return;
     if (!result.ok) {
       await this.#handleFailure(result.error, id);
@@ -468,7 +480,7 @@ export class ExcelState {
     if (path !== null) await this.loadView(path, { keepSheet: true });
   }
 
-  /** タブを切り替えた・タブの中身を捨てた。何も持たない状態に戻す。 */
+  /** 何も持たない状態に戻す。 */
   reset(): void {
     this.#listSeq += 1;
     this.files = [];
@@ -480,12 +492,6 @@ export class ExcelState {
     this.error = null;
     this.choices.forget();
     this.editing = null;
-  }
-
-  /** キャッシュから戻ったタブ。選んでいたファイルだけを覚え直し、中身は ensure() が取る。 */
-  restore(path: string | null): void {
-    this.reset();
-    this.selectedPath = path;
   }
 
   /**

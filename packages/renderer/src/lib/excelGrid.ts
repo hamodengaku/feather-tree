@@ -5,6 +5,7 @@
  * 行の高さ・列の幅はここで 1 回だけ求め、左右の両方がそれを使う。
  */
 
+import type { AlignedRows } from '@feathertree/domain';
 import type { ExcelRowSideDto, ExcelSheetLayoutDto } from '@feathertree/ipc';
 
 export const ROW_SAME = 0;
@@ -24,8 +25,8 @@ export const HEADER_HEIGHT = 20;
 /** その揃えた行に「在る」側の非表示の印（無い側の印は数えない）。 */
 function presentHiddenBits(layout: ExcelSheetLayoutDto, i: number): { present: number; hidden: number } {
   let present = 0;
-  if ((layout.oldRow[i] ?? -1) >= 0) present |= HIDDEN_OLD;
-  if ((layout.newRow[i] ?? -1) >= 0) present |= HIDDEN_NEW;
+  if ((layout.old.row[i] ?? -1) >= 0) present |= HIDDEN_OLD;
+  if ((layout.new.row[i] ?? -1) >= 0) present |= HIDDEN_NEW;
   return { present, hidden: (layout.rowHidden[i] ?? 0) & present };
 }
 
@@ -167,12 +168,20 @@ export function columnLabel(col: number): string {
   return out;
 }
 
+/**
+ * 揃えた行ごとの両側の行番号（@feathertree/domain の planSheet が受け取る形）。
+ * 幾何は側ごとのまとまりで持つので、planSheet の oldRow / newRow の形へここで渡し直す。
+ */
+export function alignedRowsOf(layout: ExcelSheetLayoutDto): AlignedRows {
+  return { oldRow: layout.old.row, newRow: layout.new.row };
+}
+
 /** 行見出しの幅（px）。両側の行番号の最大の桁数で決める（左右で同じ幅にする）。 */
 export function rowHeaderWidth(layout: ExcelSheetLayoutDto | null): number {
   if (layout === null) return 40;
   let max = 0;
   for (let i = 0; i < layout.rowCount; i += 1) {
-    max = Math.max(max, layout.oldRow[i] ?? -1, layout.newRow[i] ?? -1);
+    max = Math.max(max, layout.old.row[i] ?? -1, layout.new.row[i] ?? -1);
   }
   const digits = String(max + 1).length;
   return Math.max(32, digits * 8 + 16);

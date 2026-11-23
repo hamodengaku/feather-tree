@@ -9,6 +9,7 @@ import {
   GitWorkingDirectoryError,
 } from './errors.js';
 import { killTree } from './killTree.js';
+import type { GitCommandMeta, GitObserver, GitRunEvent, GitRunOutcome } from './observation.js';
 
 export interface GitCommand {
   readonly gitPath: string;
@@ -24,6 +25,15 @@ export interface GitCommand {
    * 共通の固定値（GIT_TERMINAL_PROMPT 等）は上書きできない。
    */
   readonly env?: Readonly<Record<string, string>>;
+  /** 記述子から来た情報（descriptor.ts）。観測の通知に載せる。 */
+  readonly meta?: GitCommandMeta;
+  /** 開始と終了を受け取る口（observation.ts）。 */
+  readonly observe?: GitObserver;
+  /**
+   * 0 でない終了コードが「失敗ではない答え」かを判定する（記述子の `benign`）。
+   * 観測の通知に載せるためのもので、実行そのものの成否は変えない。
+   */
+  readonly benignExit?: (code: number, stderr: string) => boolean;
 }
 
 export interface GitExit {
@@ -38,8 +48,39 @@ export interface ChunkSink<T> {
   finish(): T;
 }
 
-/** stderr を保持する上限。git の進捗出力で無制限に膨らむのを防ぐ。 */
-const STDERR_LIMIT = 64 * 1024;
+/**
+ * stderr を保持する上限。git の進捗出力で無制限に膨らむのを防ぐ。
+ *
+ * **先頭と末尾の両方を残す。** 失敗の理由（`fatal: ...`）は末尾に出るが、長いクローンは
+ * 進捗だけで上限を使い切る。先頭だけを残していた頃は、肝心の理由が落ちて分類できないことがあった
+ * （docs/08-refactor-plan.md 2 章 F）。先頭も残すのは、最初の警告（認証・証明書）が頭に出るため。
+ */
+const STDERR_HEAD_LIMIT = 32 * 1024;
+const STDERR_TAIL_LIMIT = 32 * 1024;
+/** 途中を捨てたことの印。stderr の分類（英語の定型文の照合）に掛からない文にしてある。 */
+const STDERR_GAP = '\n[... 途中の出力を省略 ...]\n';
+
+/**
+ * 観測の通知に載せるために控える stdout の先頭の大きさ。
+ *
+ * 失敗の理由が stdout にしか出ないコマンドがある（`merge` / `pull` の競合は
+ * `CONFLICT (content): ...` を stdout に書き、stderr は空）。実行ログに理由を残せるよう、
+ * 先頭だけを控える。本文の受け渡し（呼び出し側の sink）とは別で、成功した実行では使わない。
+ */
+const STDOUT_HEAD_LIMIT = 8 * 1024;
+
+/** 開始と終了を突き合わせる番号の連番。 */
+let runSeq = 0;
+
+/** 観測の口を呼ぶ。**観測の失敗で git の実行を壊さない。** */
+function notify(cmd: GitCommand, event: GitRunEvent): void {
+  if (cmd.observe === undefined) return;
+  try {
+    cmd.observe(event);
+  } catch {
+    // 握りつぶす（記録や表示の不具合で、利用者の操作そのものを失敗させない）
+  }
+}
 
 /*
  * 読み取り系のタイムアウト（docs/02-git-command-map.md キャンセル・タイムアウト節の表）。
@@ -149,16 +190,35 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
   // 解除は必ず finally で（途中で throw しても登録が残らないようにする）。
   const unregister = registerGitProcess(child);
 
-  let stderrText = '';
+  // すべての git 実行がここを通るので、観測もここ 1 箇所で漏れなく行える（observation.ts）
+  const runId = (runSeq += 1);
+  const observed = { runId, meta: cmd.meta ?? null, cwd: cmd.cwd, args: cmd.args } as const;
+  notify(cmd, { type: 'start', ...observed });
+  let outcome: GitRunOutcome = 'spawn-failed';
+  let exitCode = -1;
+
+  let stderrHead = '';
+  let stderrTail = '';
+  let stderrDropped = false;
   let stderrCarry = '';
   let cancelled = false;
   let timedOut = false;
 
   const appendStderr = (text: string): void => {
-    if (stderrText.length < STDERR_LIMIT) {
-      stderrText += text.slice(0, STDERR_LIMIT - stderrText.length);
+    let rest = text;
+    if (stderrHead.length < STDERR_HEAD_LIMIT) {
+      const take = rest.slice(0, STDERR_HEAD_LIMIT - stderrHead.length);
+      stderrHead += take;
+      rest = rest.slice(take.length);
+    }
+    if (rest.length === 0) return;
+    stderrTail += rest;
+    if (stderrTail.length > STDERR_TAIL_LIMIT) {
+      stderrTail = stderrTail.slice(stderrTail.length - STDERR_TAIL_LIMIT);
+      stderrDropped = true;
     }
   };
+  const stderrText = (): string => (stderrDropped ? stderrHead + STDERR_GAP + stderrTail : stderrHead + stderrTail);
 
   /**
    * 'exit' 後の読み切り猶予を延長する。プロセス終了後もまだデータが流れているなら、
@@ -166,8 +226,17 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
    */
   let extendDrain: (() => void) | undefined;
 
+  const stdoutHead: Buffer[] = [];
+  let stdoutHeadBytes = 0;
+
   child.stdout?.on('data', (chunk: Buffer) => {
     extendDrain?.();
+    // 観測に載せる先頭だけを控える（観測の口が無ければ控えない）
+    if (cmd.observe !== undefined && stdoutHeadBytes < STDOUT_HEAD_LIMIT) {
+      const part = chunk.subarray(0, STDOUT_HEAD_LIMIT - stdoutHeadBytes);
+      stdoutHead.push(part);
+      stdoutHeadBytes += part.length;
+    }
     hooks.onStdout?.(chunk);
   });
 
@@ -269,14 +338,47 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
     });
 
     if (hooks.onStderrLine && stderrCarry.length > 0) hooks.onStderrLine(stderrCarry);
-    if (timedOut) throw new GitTimeoutError(cmd.timeoutMs ?? 0);
-    if (cancelled) throw new GitCancelledError();
+    if (timedOut) {
+      outcome = 'timeout';
+      throw new GitTimeoutError(cmd.timeoutMs ?? 0);
+    }
+    if (cancelled) {
+      outcome = 'cancelled';
+      throw new GitCancelledError();
+    }
 
-    return { code, elapsedMs: Date.now() - startedAt, stderr: stderrText };
+    outcome = 'exited';
+    exitCode = code;
+    return { code, elapsedMs: Date.now() - startedAt, stderr: stderrText() };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
     unregister();
+    if (cmd.observe !== undefined) {
+      const stderr = stderrText();
+      const nonZero = outcome === 'exited' && exitCode !== 0;
+      let benign = false;
+      if (nonZero && cmd.benignExit !== undefined) {
+        try {
+          benign = cmd.benignExit(exitCode, stderr);
+        } catch {
+          // 判定の失敗で実行を壊さない（失敗として記録されるだけ）
+        }
+      }
+      // バイナリ（blob の本文など）は載せない。NUL を含むかで見分ける
+      const head = nonZero && !benign ? Buffer.concat(stdoutHead) : null;
+      const stdout = head === null || head.includes(0) ? '' : head.toString('utf8');
+      notify(cmd, {
+        type: 'end',
+        ...observed,
+        outcome,
+        exitCode,
+        benign,
+        elapsedMs: Date.now() - startedAt,
+        stderr,
+        stdout,
+      });
+    }
     /*
      * 孫が掴んだままのパイプを手放す。
      * 'close' を待たずに解決した場合、読み口を開けたままにすると

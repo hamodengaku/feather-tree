@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { GitCancelledError, GitCommandError, GitNotFoundError, GitParseError, GitTimeoutError } from '@feathertree/git';
 import {
   DESTRUCTIVE_ACTIONS,
   describeAction,
+  gitInstallGuide,
   mapGitOutput,
   mapGitStderr,
   requiresConfirmation,
+  toMappedError,
   validateIdentityValue,
 } from '../src/index.js';
 
@@ -143,6 +146,54 @@ describe('エラーメッセージのマッピング', () => {
   it('どちらも当たらなければ、中身のある方の原文を残す', () => {
     expect(mapGitOutput('', 'something on stdout', 1).detail).toBe('something on stdout');
     expect(mapGitOutput('something on stderr', 'noise', 1).detail).toBe('something on stderr');
+  });
+});
+
+describe('git 層の例外の写像（toMappedError）', () => {
+  it('git の失敗は失敗の分類から文言にする（stdout も見る）', () => {
+    const mapped = toMappedError(new GitCommandError(['merge'], 1, '', 'CONFLICT (content): Merge conflict in a.txt'));
+    expect(mapped).toMatchObject({ kind: 'git-failed', exitCode: 1 });
+    expect(mapped.message).toContain('コンフリクト');
+  });
+
+  /*
+   * 文言の表は git の英語の原文を前提にしている（git 層が LC_MESSAGES / LANGUAGE を固定して実行する理由）。
+   * 翻訳された文面がそのまま来ると、同じ失敗でも汎用の文言に落ちる。
+   */
+  it('翻訳された文面では当たらない（英語に固定して実行するのが前提）', () => {
+    expect(mapGitStderr('fatal: not a git repository (or any of the parent directories): .git', 128).kind).toBe(
+      'not-a-repository',
+    );
+    const translated = mapGitStderr('致命的: git リポジトリではありません (またはいずれかの親ディレクトリ): .git', 128);
+    expect(translated.kind).toBe('git-failed');
+    expect(translated.message).toBe('git の実行に失敗しました。');
+  });
+
+  it('タイムアウトは内部エラーではなく「応答がありませんでした（秒）」', () => {
+    const mapped = toMappedError(new GitTimeoutError(120_000));
+    expect(mapped.kind).toBe('git-failed');
+    expect(mapped.message).toBe('git の応答がありませんでした（120 秒）。');
+  });
+
+  it('中止・解釈の失敗は従来どおり', () => {
+    expect(toMappedError(new GitCancelledError()).kind).toBe('cancelled');
+    expect(toMappedError(new GitParseError('x')).kind).toBe('internal');
+  });
+
+  it('git が無いときの案内は OS で言い分ける（macOS で Windows の案内を出さない）', () => {
+    const notFound = new GitNotFoundError('git');
+    expect(toMappedError(notFound, 'win32').message).toBe(
+      'git を実行できませんでした。Git for Windows を導入してください。',
+    );
+    expect(toMappedError(notFound, 'darwin').message).not.toContain('Windows');
+    expect(toMappedError(notFound, 'darwin').message).toContain('Homebrew');
+    expect(toMappedError(notFound, 'linux').message).not.toContain('Windows');
+  });
+
+  it('導入の案内は OS ごとに別の文面', () => {
+    expect(gitInstallGuide('win32').long).toContain('gitforwindows.org');
+    expect(gitInstallGuide('darwin').long).toContain('xcode-select --install');
+    expect(gitInstallGuide('linux').long).not.toContain('Windows');
   });
 });
 

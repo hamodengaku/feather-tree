@@ -229,8 +229,7 @@ export function ancestorKeys(scope: BranchScope, shortName: string): string[] {
  * 実際に起きた事故: `<BranchPane />` を表示モードの分岐の両枝に重複して書いていたため、
  * モードを切り替えるたびにコンポーネントが作り直され、シード済みの記録（`seeded`）が
  * 初期化されて、**利用者が意図的に畳んだフォルダが開き直されていた**。
- * 記録はコンポーネントの生存期間に結びつくので、コンポーネントを生かし続けること自体が
- * 仕様の一部になる（App.svelte 側の責務）。
+ * いまは記録をタブの状態（state/refs.svelte.ts の `RefsStore`）が持つので、ペインが破棄されても失われない。
  */
 export interface SeedInput {
   /** アクティブなタブ。null ならまだ何も開いていない。 */

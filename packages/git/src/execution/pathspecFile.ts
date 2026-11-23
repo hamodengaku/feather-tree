@@ -56,17 +56,21 @@ export async function withMessageFile<T>(
  * 実行基盤が stdin を持たない（stdio の 0 は ignore）ため、パッチは必ずファイルにする。
  * withMessageFile と違い **改行変換を一切しない**。CR は diff 本文の一部（CRLF ファイル）で、
  * LF へ正規化するとパッチが壊れて `corrupt patch` になる。
+ *
+ * `encoding` が `latin1` なら、パッチの 1 文字を 1 バイトとして書く（diff の出力をバイトのまま読んで組んだパッチ。
+ * UTF-8 でないファイルの本文を元のバイトに戻す。parsing/patch.ts の `BuiltPatch.encoding`）。
  */
 export async function withPatchFile<T>(
   tempDir: string,
   patch: string,
+  encoding: 'latin1' | 'utf8',
   fn: (patchFile: string) => Promise<T>,
 ): Promise<T> {
   await mkdir(tempDir, { recursive: true });
   const file = join(tempDir, `patch-${randomBytes(8).toString('hex')}.patch`);
 
-  // UTF-8・BOM なし・内容そのまま
-  await writeFile(file, patch, { encoding: 'utf8' });
+  // BOM なし・内容そのまま
+  await writeFile(file, patch, { encoding });
 
   try {
     return await fn(file);

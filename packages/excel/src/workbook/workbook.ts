@@ -13,23 +13,16 @@
  */
 
 import { DEFAULT_LIMITS, type ExcelLimits } from '../limits.js';
-import type { OpenFailure, OpenResult, SheetInfo, SheetKind, SheetState, Workbook } from '../model/types.js';
+import type { OpenFailure, OpenResult, SheetInfo, SheetKind, Workbook } from '../model/types.js';
 import { parseRels, relsPathOf, type Relationship } from '../opc/rels.js';
+import { bookPartOf, parseWorkbookPart, workbookPartOf } from '../opc/workbookParts.js';
 import { parseWorksheet } from '../sheet/worksheet.js';
 import { sniffExcel } from '../sniff.js';
-import { XML_EOF, XML_START, XmlScanner } from '../xml/scanner.js';
 import { openZip, readZipEntry, type Inflater, type ZipArchive } from '../zip/reader.js';
 import { parseSharedStrings } from './sst.js';
 import { parseStyles, type StyleTable } from '../style/styles.js';
 import { parseTheme } from '../style/theme.js';
 import { DEFAULT_THEME } from '../style/colors.js';
-
-interface SheetEntry {
-  readonly name: string;
-  readonly sheetId: number;
-  readonly state: SheetState;
-  readonly relId: string;
-}
 
 /** 1 シート読むごとに 1 回 yield し、最後に結果を返す。 */
 export function* openWorkbookSteps(
@@ -58,14 +51,9 @@ export function* openWorkbookSteps(
   const reader = new PartReader(zip.archive, inflate, limits);
 
   // ブック本体の部品
-  let workbookPath = 'xl/workbook.xml';
   const rootRels = reader.read('_rels/.rels');
-  if (rootRels.kind === 'ok') {
-    const office = parseRels(rootRels.data, '').find((r) => r.type === 'officeDocument' && r.target !== null);
-    if (office?.target != null) workbookPath = office.target;
-  } else if (rootRels.kind === 'too-large') {
-    return failed('too-large');
-  }
+  if (rootRels.kind === 'too-large') return failed('too-large');
+  const workbookPath = workbookPartOf(rootRels.kind === 'ok' ? rootRels.data : null);
   if (workbookPath.toLowerCase().endsWith('.bin')) return failed('not-spreadsheet');
 
   const wb = reader.read(workbookPath);
@@ -82,8 +70,7 @@ export function* openWorkbookSteps(
 
   // 共有文字列（無いブックもある）
   let sst: string[] = [];
-  const sstRel = rels.find((r) => r.type === 'sharedStrings' && r.target !== null);
-  const sstPath = sstRel?.target ?? (reader.has('xl/sharedStrings.xml') ? 'xl/sharedStrings.xml' : null);
+  const sstPath = bookPartOf(rels, 'sharedStrings', (path) => reader.has(path));
   if (sstPath !== null) {
     const part = reader.read(sstPath);
     if (part.kind === 'too-large') return failed('too-large');
@@ -92,12 +79,11 @@ export function* openWorkbookSteps(
 
   // 書式（M2）。テーマの色を先に読む（styles.xml の色がテーマを指すため）。どちらも無くてよい
   let theme: readonly string[] = DEFAULT_THEME;
-  const themeRel = rels.find((r) => r.type === 'theme' && r.target !== null);
-  const themePart = reader.read(themeRel?.target ?? 'xl/theme/theme1.xml');
+  const has = (path: string): boolean => reader.has(path);
+  const themePart = reader.read(bookPartOf(rels, 'theme', has) ?? '');
   if (themePart.kind === 'ok') theme = parseTheme(themePart.data);
   let styles: StyleTable | null = null;
-  const stylesRel = rels.find((r) => r.type === 'styles' && r.target !== null);
-  const stylesPart = reader.read(stylesRel?.target ?? 'xl/styles.xml');
+  const stylesPart = reader.read(bookPartOf(rels, 'styles', has) ?? '');
   if (stylesPart.kind === 'too-large') return failed('too-large');
   if (stylesPart.kind === 'ok') styles = parseStyles(stylesPart.data, theme);
 
@@ -160,30 +146,6 @@ function kindOf(type: string | undefined): SheetKind {
   if (type === 'worksheet') return 'worksheet';
   if (type === 'chartsheet') return 'chartsheet';
   return 'other';
-}
-
-function parseWorkbookPart(bytes: Uint8Array): { sheets: SheetEntry[]; date1904: boolean } {
-  const sheets: SheetEntry[] = [];
-  let date1904 = false;
-  const x = new XmlScanner(bytes);
-  for (let k = x.next(); k !== XML_EOF; k = x.next()) {
-    if (k !== XML_START) continue;
-    if (x.nameIs('workbookPr')) {
-      date1904 = x.attrBool('date1904', false);
-    } else if (x.nameIs('sheet')) {
-      const name = x.attr('name');
-      const relId = x.attr('id');
-      if (name === null || relId === null) continue;
-      const state = x.attr('state');
-      sheets.push({
-        name,
-        sheetId: x.attrInt('sheetId', -1),
-        state: state === 'hidden' || state === 'veryHidden' ? state : 'visible',
-        relId,
-      });
-    }
-  }
-  return { sheets, date1904 };
 }
 
 type PartRead =

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { win32 } from 'node:path';
 
 /**
  * git のプロセスツリーごと終了させる。
@@ -67,9 +68,23 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
   });
 }
 
+/**
+ * taskkill の絶対パス。
+ *
+ * **bare 名（`taskkill`）で起動しない**（診断 1-A / 1-B と同じ規則。`reg` / `wt.exe` / `powershell.exe` /
+ * `ssh` を絶対パスへ揃えたのと同じ理由）。Windows の libuv は相対名を cwd から先に探すので、
+ * 作業フォルダに同名の実行ファイルを置かれると、そちらを掴む余地が生まれる。
+ * ここだけ bare 名のまま残っていた（docs/08-refactor-plan.md 2 章）。
+ */
+function taskkillPath(): string {
+  // 環境変数が無いのは通常ありえないが、そのときも bare 名へは落とさず既定の場所を見る
+  const systemRoot = process.env['SystemRoot'] ?? process.env['windir'] ?? 'C:' + win32.sep + 'Windows';
+  return win32.join(systemRoot, 'System32', 'taskkill.exe');
+}
+
 function forceKillWindows(pid: number): Promise<void> {
   return new Promise((resolve) => {
-    const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+    const killer = spawn(taskkillPath(), ['/PID', String(pid), '/T', '/F'], {
       windowsHide: true,
       stdio: 'ignore',
     });

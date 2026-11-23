@@ -1,9 +1,9 @@
-import { readFile, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCancelledError, GitCommandError, WorktreeFileLockedError } from '../execution/errors.js';
-import { READ_PREFIX } from '../execution/gitEnvironment.js';
-import { DIFF_TIMEOUT_MS, runGitStream } from '../execution/spawnGit.js';
+import { commandError } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
+import { GitCancelledError } from '../execution/errors.js';
+import { classifyGitFailure } from '../execution/failure.js';
+import { runGitStream } from '../execution/spawnGit.js';
+import { readWorktreeFile, writeWorktreeFile } from '../execution/worktreeFile.js';
 import { looksBinary } from '../parsing/diff.js';
 import type { GitContext } from './context.js';
 
@@ -39,6 +39,56 @@ export function revisionSpec(revision: BlobRevision): string {
   return REVISION_SPEC[revision];
 }
 
+/*
+ * #48 / #49 はどちらも 1 件ぶんの読み取りなので区分 `diff`（巨大なバイナリを引いたときの上限）。
+ */
+
+const SHOW_BLOB = gitCommand({
+  rows: [
+    {
+      id: 48,
+      title: 'blob の全文取得（Unity 展開用）',
+      command:
+        '`show HEAD:<path>` / `show :<path>` / `show :<n>:<path>`（n = 1 / 2 / 3。未マージのときだけ。決定 32）',
+    },
+  ],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (revision: BlobRevision, path: string) => ['show', revisionSpec(revision) + path],
+  // 見出しは以前の実行ログのまま（HEAD と index はパスだけ、index の段は段の印つき）
+  label: (revision: BlobRevision, path: string) =>
+    revision === 'HEAD' || revision === 'index' ? ['show', path] : ['show', revisionSpec(revision) + path],
+  // その版に無い（新規ファイルなど）は失敗ではない。readBlobText が null を返す条件と同じ
+  benign: (exit) => isMissingBlob(exit.stderr),
+});
+
+const CAT_FILE = gitCommand({
+  rows: [
+    {
+      id: 49,
+      title: 'HEAD 版・index の段の実体取得（Excel 差分用・smudge 済み）',
+      command:
+        '`cat-file --filters HEAD:<path>` / `cat-file --filters :<n>:<path>`（n = 2 / 3。未マージのときだけ。決定 34）',
+    },
+  ],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (revision: FilteredRevision, path: string) => ['cat-file', '--filters', revisionSpec(revision) + path],
+  label: (revision: FilteredRevision, path: string) => ['cat-file', revisionSpec(revision) + path],
+  // その版に無いのは失敗ではない。readBlobFiltered が null を返す条件と同じ
+  benign: (exit, revision) => isMissingIn(revision, exit.stderr),
+});
+
+/**
+ * #48 の「その版にそのパスが無い」か（新規ファイル、HEAD が無いリポジトリ、削除済み）。
+ * 文面の照合は execution/failure.ts（取りこぼしても GitCommandError になるだけで、誤って成功にはしない）。
+ */
+function isMissingBlob(stderr: string): boolean {
+  return classifyGitFailure(stderr).includes('blob-path-missing');
+}
+
 export interface BlobText {
   /** バイナリ（先頭に NUL がある）なら null。LFS のポインタは「テキスト」として返る。 */
   readonly text: string | null;
@@ -57,11 +107,11 @@ export async function readBlobText(
   revision: BlobRevision,
   path: string,
 ): Promise<BlobText | null> {
-  const spec = revisionSpec(revision) + path;
   const chunks: Buffer[] = [];
+  const cmd = SHOW_BLOB.invoke(ctx, [revision, path]);
 
   const { exit, result } = await runGitStream(
-    commandFor(ctx, [...READ_PREFIX, 'show', spec], { timeoutMs: DIFF_TIMEOUT_MS }),
+    cmd,
     {
       push: (chunk: Buffer) => chunks.push(chunk),
       finish: () => Buffer.concat(chunks),
@@ -70,10 +120,9 @@ export async function readBlobText(
   );
 
   if (exit.code !== 0) {
-    // その版にそのパスが無い（新規ファイル、HEAD が無いリポジトリ、削除済み）。
-    // 呼び出し側は「旧側が空」として扱えるので、ここでは失敗にしない
-    if (isMissingPath(exit.stderr)) return null;
-    throw new GitCommandError(['show'], exit.code, exit.stderr);
+    // その版にそのパスが無い。呼び出し側は「旧側が空」として扱えるので、ここでは失敗にしない
+    if (isMissingBlob(exit.stderr)) return null;
+    throw commandError(cmd, exit);
   }
 
   if (looksBinary(result)) return { text: null, bytes: result.length };
@@ -81,60 +130,13 @@ export async function readBlobText(
 }
 
 /**
- * 「その版にそのパスが無い」を表す stderr か。
- *
- * git のメッセージは版によって揺れるので、**語を 1 つに絞らず**複数見る。
- * 取りこぼしても `GitCommandError` になるだけで、誤って成功にはしない。
+ * #49 の「その版にそのパスが無い」か。HEAD 版と index の段で見る文面が違う（execution/failure.ts）。
+ * どちらも、smudge の失敗の定型文は「無い」にしない（LFS の実体が取れないのを新規ファイルと取り違えない）。
  */
-function isMissingPath(stderr: string): boolean {
-  const text = stderr.toLowerCase();
-  return (
-    text.includes('does not exist') ||
-    text.includes('exists on disk, but not in') ||
-    text.includes('unknown revision') ||
-    text.includes('path ') ||
-    text.includes('invalid object name') ||
-    // コミットが 1 つも無いリポジトリの HEAD:<path>
-    text.includes('not a valid object name')
-  );
-}
-
-/**
- * #49 用の「HEAD にそのパスが無い」。`isMissingPath` より狭く取る。
- *
- * `cat-file --filters` は smudge（git-lfs）の失敗もここに流れてくる。その文面は
- * `<path>: smudge filter lfs failed` のようにパスを含むので、`path ` のような広い語で拾うと
- * 「LFS の実体が取れない」を「HEAD に無い（新規ファイル）」と取り違えて黙ってしまう。
- */
-function isMissingInHead(stderr: string): boolean {
-  const text = stderr.toLowerCase();
-  // フィルタの失敗の定型文（<path>: smudge filter <name> failed）。パスに filter という語が入っていても誤らないよう、
-  // 語の有無ではなく定型文で見る
-  if (/smudge filter [^ ]+ failed|clean filter [^ ]+ failed|external filter .* failed/.test(text)) return false;
-  return (
-    text.includes('does not exist in') ||
-    text.includes('exists on disk, but not in') ||
-    text.includes('not a valid object name') ||
-    text.includes('invalid object name')
-  );
-}
-
-/**
- * #49 の index の段（`:<n>:<path>`）用の「その段が無い」（決定 34）。
- *
- * 削除との衝突・片側だけで追加したファイルでは、未マージでも段が 1 つ欠ける。そのときの文面は
- * `path '<path>' is in the index, but not at stage <n>`。index にそもそも無ければ
- * `does not exist (neither on disk nor in the index)` / `exists on disk, but not in the index`。
- * HEAD 版と同じく、smudge の失敗の定型文は「無い」にしない。
- */
-function isMissingInStage(stderr: string): boolean {
-  const text = stderr.toLowerCase();
-  if (/smudge filter [^ ]+ failed|clean filter [^ ]+ failed|external filter .* failed/.test(text)) return false;
-  return (
-    text.includes('but not at stage') ||
-    text.includes('neither on disk nor in the index') ||
-    text.includes('exists on disk, but not in the index')
-  );
+function isMissingIn(revision: FilteredRevision, stderr: string): boolean {
+  const reasons = classifyGitFailure(stderr);
+  if (reasons.includes('filter-failed')) return false;
+  return reasons.includes(revision === 'HEAD' ? 'head-path-missing' : 'stage-path-missing');
 }
 
 /** 利用者が中止したか（await を挟むと変わるので、式の型の絞り込みに頼らず毎回読む）。 */
@@ -205,11 +207,10 @@ export async function readBlobFiltered(
   const chunks: Buffer[] = [];
   let total = 0;
   let overflow = false;
+  const cmd = CAT_FILE.invoke(ctx, [revision, path]);
   try {
     const { exit } = await runGitStream(
-      commandFor(ctx, [...READ_PREFIX, 'cat-file', '--filters', revisionSpec(revision) + path], {
-        timeoutMs: DIFF_TIMEOUT_MS,
-      }),
+      cmd,
       {
         push: (chunk: Buffer) => {
           if (overflow) return;
@@ -228,8 +229,8 @@ export async function readBlobFiltered(
     );
     if (overflow) return { kind: 'too-large', bytes: total };
     if (exit.code !== 0) {
-      if (revision === 'HEAD' ? isMissingInHead(exit.stderr) : isMissingInStage(exit.stderr)) return null;
-      throw new GitCommandError(['cat-file', '--filters'], exit.code, exit.stderr);
+      if (isMissingIn(revision, exit.stderr)) return null;
+      throw commandError(cmd, exit);
     }
     return { kind: 'ok', bytes: Buffer.concat(chunks) };
   } catch (err) {
@@ -245,6 +246,7 @@ export async function readBlobFiltered(
  * 作業ツリーのファイルをバイト列のまま読む（**git は 0 プロセス**。Excel 差分の新側。決定 33）。
  *
  * 先に大きさを見て、上限を超えていれば読まない。無ければ null（削除されたファイル）。
+ * フォルダなど通常のファイルでないものも null。
  * Excel が読み取りも許さない形で開いている（EBUSY / EPERM）ときは `WorktreeFileLockedError`。
  */
 export async function readWorktreeBytes(
@@ -252,38 +254,20 @@ export async function readWorktreeBytes(
   path: string,
   options: BlobBytesOptions,
 ): Promise<BlobBytes | null> {
-  const absolute = join(ctx.cwd, path);
-  try {
-    const info = await stat(absolute);
-    if (!info.isFile()) return null;
-    if (info.size > options.maxBytes) return { kind: 'too-large', bytes: info.size };
-    const bytes = await readFile(absolute, ctx.signal === undefined ? {} : { signal: ctx.signal });
-    if (bytes.length > options.maxBytes) return { kind: 'too-large', bytes: bytes.length };
-    return { kind: 'ok', bytes };
-  } catch (err) {
-    if (ctx.signal?.aborted === true) throw new GitCancelledError();
-    if (isNotFound(err)) return null;
-    const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;
-    if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') throw new WorktreeFileLockedError(path, err);
-    throw err;
-  }
+  const read = await readWorktreeFile(ctx, path, { maxBytes: options.maxBytes, lockedError: true });
+  if (read.kind === 'missing' || read.kind === 'not-a-file') return null;
+  return read;
 }
 
 /**
  * 作業ツリーのファイルへバイト列をそのまま書く（**git は 0 プロセス**。Excel のコンフリクトの採用。決定 34）。
  *
- * インデックスには触れない（`writeConflictText` と同じ。解決済みにするのは利用者のステージ）。
+ * インデックスには触れない（解決済みにするのは利用者のステージ）。未マージの解消の書き戻しはすべてここを通る
+ * （core の `session/conflict/` の共通の骨格）。
  * Excel が開いていて書かせてくれない（EBUSY / EPERM）ときは `WorktreeFileLockedError`。
  */
 export async function writeWorktreeBytes(ctx: GitContext, path: string, bytes: Uint8Array): Promise<void> {
-  try {
-    await writeFile(join(ctx.cwd, path), bytes, ctx.signal === undefined ? {} : { signal: ctx.signal });
-  } catch (err) {
-    if (ctx.signal?.aborted === true) throw new GitCancelledError();
-    const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : undefined;
-    if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') throw new WorktreeFileLockedError(path, err);
-    throw err;
-  }
+  await writeWorktreeFile(ctx, path, bytes, { lockedError: true });
 }
 
 /**
@@ -294,27 +278,17 @@ export async function writeWorktreeBytes(ctx: GitContext, path: string, bytes: U
  * 旧側（`readBlobText`）との食い違いは unity 層の `verifyAlignment` が検査する
  * （docs/02-git-command-map.md「Unity の YAML と blob の全文取得」）。
  *
- * **ここには timeoutMs が無い。** git を起動しないので spawnGit のタイマーが存在しない。
- * 代わりに readFile へ AbortSignal を渡し、切断されたネットワークドライブ上の
- * ファイルで固まらないようにする（`getUntrackedFileDiff` と同じ作法）。
+ * 作業ツリーに無い（削除された）なら null。旧側だけで見せられるので失敗にはしない。
+ * フォルダだった（EISDIR）ときは読みの失敗をそのまま投げる。
  */
 export async function readWorktreeText(ctx: GitContext, path: string): Promise<BlobText | null> {
-  let buf: Buffer;
-  try {
-    buf = await readFile(join(ctx.cwd, path), ctx.signal === undefined ? {} : { signal: ctx.signal });
-  } catch (err) {
-    if (ctx.signal?.aborted === true) throw new GitCancelledError();
-    // 作業ツリーに無い（削除された）。旧側だけで見せられるので失敗にはしない
-    if (isNotFound(err)) return null;
-    throw err;
-  }
+  const read = await readWorktreeFile(ctx, path);
+  if (read.kind === 'missing') return null;
+  if (read.kind === 'not-a-file') throw read.cause;
+  // 上限を渡していないので too-large にはならない（型の上で絞るためだけの枝）
+  if (read.kind === 'too-large') throw new RangeError('上限を渡していない読みが too-large を返しました');
+  const buf = read.bytes;
 
   if (looksBinary(buf)) return { text: null, bytes: buf.length };
   return { text: buf.toString('utf8'), bytes: buf.length };
-}
-
-function isNotFound(err: unknown): boolean {
-  if (typeof err !== 'object' || err === null) return false;
-  const code = (err as { code?: unknown }).code;
-  return code === 'ENOENT' || code === 'ENOTDIR';
 }

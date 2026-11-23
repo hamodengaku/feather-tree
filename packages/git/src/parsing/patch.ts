@@ -54,6 +54,11 @@ export interface BuiltPatch {
   readonly patch: string;
   /** パッチに載った変更行（+/-）の数。 */
   readonly changedLines: number;
+  /**
+   * パッチの文字列をファイルへ書くときの文字コード。diff にバイトのままの写し（`bytewise`）があれば、
+   * そこから組んだので `latin1`（1 文字 = 元の 1 バイト）。無ければ `utf8`。
+   */
+  readonly encoding: 'latin1' | 'utf8';
 }
 
 /**
@@ -126,13 +131,21 @@ export function buildHunkPatch(
   const inPreimage = (kind: DiffLineKind): boolean =>
     kind === 'context' || (forward ? kind === 'removed' : kind === 'added');
 
-  const out: string[] = [...diff.preamble];
+  /*
+   * 本文はバイトのままの写しから取る（あれば）。画面用の本文（UTF-8 として読んだもの）から組むと、
+   * UTF-8 でないファイル（Shift_JIS など）の文字が置換文字になって index へ入る。
+   * 行の並びは画面用と同じなので、添字（pick.index・pick.lines）はそのまま使える。
+   */
+  const bytewise =
+    diff.bytewise !== undefined && diff.bytewise.hunks.length === diff.hunks.length ? diff.bytewise : null;
+  const source = bytewise ?? diff;
+  const out: string[] = [...source.preamble];
   /** ここまでに出力した hunk が非権威側の行番号をどれだけずらしたか。 */
   let drift = 0;
   let changedLines = 0;
 
   for (const pick of [...picks].sort((a, b) => a.index - b.index)) {
-    const hunk = diff.hunks[pick.index];
+    const hunk = source.hunks[pick.index];
     if (hunk === undefined) throw new PatchBuildError('no-such-hunk');
     const selected = pick.lines === null ? null : new Set(pick.lines);
 
@@ -244,5 +257,5 @@ export function buildHunkPatch(
 
   // 末尾は必ず改行で終える（git apply の要求）
   out.push('');
-  return { patch: out.join(LF), changedLines };
+  return { patch: out.join(LF), changedLines, encoding: bytewise === null ? 'utf8' : 'latin1' };
 }

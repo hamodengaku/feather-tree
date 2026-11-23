@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { IDENTITY_MAP, buildRowMap, remapFormula, remapRefText, remapSqref, type FormulaContext, type RowMap } from '../src/write/refs.js';
 import { crc32, writeZip } from '../src/write/zipWriter.js';
 import { openZip, readZipEntry, type InflateResult } from '../src/index.js';
-import { buildZip } from './zipBuilder.js';
+import { buildZip } from '@feathertree/testkit/xlsx';
 
 /*
  * 行の挿入・削除の参照の付け替え（docs/07 5.2）と ZIP の書き出し（docs/07 2 章）。

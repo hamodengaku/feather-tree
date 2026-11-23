@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@feathertree/core": "*",
+    "@feathertree/domain": "*",
     "@feathertree/ipc": "*"
   }
 }

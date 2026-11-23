@@ -1,8 +1,7 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRepo, GIT_PATH, logLabel, removeDir, runGit, tempDirFor, type TestRepo } from '@feathertree/testkit';
 import {
   CommandLog,
   DEFAULT_SETTINGS,
@@ -13,45 +12,15 @@ import {
   TooManyPathsError,
 } from '../src/index.js';
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-op-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
-
-function git(cwd: string, args: readonly string[]): Promise<void> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true, stdio: 'ignore' });
-    child.on('error', rej);
-    child.on('close', (code) => (code === 0 ? res() : rej(new Error(`git failed: ${String(code)}`))));
-  });
-}
-
-/** 検証用に git の出力を読む（アプリの層を通さず、実リポジトリの状態を直接確かめる）。 */
-function gitOut(cwd: string, args: readonly string[]): Promise<string> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], {
-      cwd,
-      shell: false,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    let out = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => (out += chunk));
-    child.on('error', rej);
-    child.on('close', (code) => (code === 0 ? res(out) : rej(new Error(`git failed: ${String(code)}`))));
-  });
-}
-
 describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
+  let repo: TestRepo;
   let dir: string;
   let manager: SessionManager;
   let commandLog: CommandLog;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
+    repo = await createRepo({ suite: 'core-op-tests' });
+    dir = repo.dir;
 
     commandLog = new CommandLog();
     manager = new SessionManager({
@@ -63,7 +32,7 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+    await repo.cleanup();
   });
 
   async function write(rel: string, content: string): Promise<void> {
@@ -78,17 +47,17 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
 
   /** index と HEAD の差があるパス（`git diff --cached --name-only`）。 */
   async function diffCachedNames(): Promise<string[]> {
-    return lines(await gitOut(dir, ['diff', '--cached', '--name-only']));
+    return lines(await runGit(dir, ['diff', '--cached', '--name-only']));
   }
 
   /** 作業ツリーと index の差があるパス（`git diff --name-only`）。 */
   async function diffNames(): Promise<string[]> {
-    return lines(await gitOut(dir, ['diff', '--name-only']));
+    return lines(await runGit(dir, ['diff', '--name-only']));
   }
 
   /** index に載っている内容（`git show :<path>`）。 */
   async function showIndex(rel: string): Promise<string> {
-    return await gitOut(dir, ['show', ':' + rel]);
+    return await runGit(dir, ['show', ':' + rel]);
   }
 
   it('kind all でパス配列を IPC に流さずに全件ステージできる', async () => {
@@ -104,8 +73,8 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
 
   it('kind filtered でグループを指定してステージできる', async () => {
     await write('a.txt', 'one');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('a.txt', 'two');
     await write('new.txt', 'y');
 
@@ -128,15 +97,15 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     await ops.stage({ kind: 'all' });
 
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args[0]).sort()).toEqual(['add', 'status']);
+    expect(added.map((e) => logLabel(e)[0]).sort()).toEqual(['add', 'status']);
   });
 
   it('破棄は常に #7 だけを打つ（ステージ済みの有無で切り替えない）', async () => {
     await write('a.txt', 'one');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('a.txt', 'staged');
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     await write('a.txt', 'worktree');
 
     const session = await manager.open(dir);
@@ -147,8 +116,8 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
 
     // 打つのは restore（#7）と status の 2 本だけ
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args[0]).sort()).toEqual(['restore', 'status']);
-    expect(added.find((e) => e.args[0] === 'restore')?.args).not.toContain('--staged');
+    expect(added.map((e) => logLabel(e)[0]).sort()).toEqual(['restore', 'status']);
+    expect(added.find((e) => logLabel(e)[0] === 'restore')?.args).not.toContain('--staged');
 
     // 作業ツリーは**インデックスの内容**（= ステージした 'staged'）に戻る。HEAD の 'one' ではない
     expect(await readFile(join(dir, 'a.txt'), 'utf8')).toBe('staged');
@@ -158,10 +127,10 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
 
   it('ステージ済みがあるファイルの変更を破棄しても、インデックスの内容は温存される', async () => {
     await write('a.txt', 'one');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('a.txt', 'staged');
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     await write('a.txt', 'worktree');
 
     const session = await manager.open(dir);
@@ -179,8 +148,8 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
   it('ignore にかかる追跡済みファイルが混ざっても一括ステージできる（追跡済みは add -u）', async () => {
     await write('ign/a.txt', '1');
     await write('ign/b.txt', '1');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     // 後から ignore に足したフォルダの中の追跡済みファイル（Unity の生成物で典型）
     await write('.gitignore', 'ign/\n');
     await write('ign/a.txt', '2');
@@ -194,15 +163,15 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     await ops.stage({ kind: 'filtered', filter: { group: 'changes' } });
 
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args.join(' ')).sort()).toEqual(['add', 'add -u', 'status']);
+    expect(added.map((e) => logLabel(e).join(' ')).sort()).toEqual(['add', 'add -u', 'status']);
     expect((await diffCachedNames()).sort()).toEqual(['.gitignore', 'ign/a.txt', 'ign/b.txt', 'new.txt']);
     expect(session.getStatusSummary().counts.unstaged).toBe(0);
   });
 
   it('追跡済みだけならステージは add -u の 1 本', async () => {
     await write('a.txt', 'one');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('a.txt', 'two');
 
     const session = await manager.open(dir);
@@ -212,21 +181,21 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     await ops.stage({ kind: 'paths', paths: ['a.txt'] });
 
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args.join(' ')).sort()).toEqual(['add -u', 'status']);
+    expect(added.map((e) => logLabel(e).join(' ')).sort()).toEqual(['add -u', 'status']);
   });
 
   it('破棄の選択に未追跡・競合が混ざっても失敗しない（追跡済みは #7、未追跡は #9、競合は触らない）', async () => {
     await write('mod.txt', 'one');
     await write('conf.txt', 'base');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
-    await git(dir, ['switch', '-c', 'topic']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['switch', '-c', 'topic']);
     await write('conf.txt', 'topic');
-    await git(dir, ['commit', '-am', 'topic']);
-    await git(dir, ['switch', 'main']);
+    await runGit(dir, ['commit', '-am', 'topic']);
+    await runGit(dir, ['switch', 'main']);
     await write('conf.txt', 'main');
-    await git(dir, ['commit', '-am', 'main']);
-    await git(dir, ['merge', 'topic']).catch(() => undefined);
+    await runGit(dir, ['commit', '-am', 'main']);
+    await runGit(dir, ['merge', 'topic']).catch(() => undefined);
     await write('mod.txt', 'two');
     await write('untracked.txt', 'trash');
 
@@ -241,7 +210,7 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
 
     expect(outcome.affected).toBe(2);
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args[0]).sort()).toEqual(['clean', 'restore', 'status']);
+    expect(added.map((e) => logLabel(e)[0]).sort()).toEqual(['clean', 'restore', 'status']);
     expect(await readFile(join(dir, 'mod.txt'), 'utf8')).toBe('one');
     await expect(stat(join(dir, 'untracked.txt'))).rejects.toThrow();
     // 競合中のファイルは解決の途中経過を捨てない
@@ -250,8 +219,8 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
 
   it('未追跡削除は未追跡エントリだけに絞る（追跡ファイルを誤って消さない）', async () => {
     await write('tracked.txt', 'keep');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('tracked.txt', 'modified');
     await write('untracked.txt', 'trash');
 
@@ -271,12 +240,15 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     const session = await manager.open(dir);
     const ops = new SessionOperations(session);
     await ops.stage({ kind: 'all' });
-    const seqBefore = session.statusSeq;
+    const before = session.revisions;
 
     const result = await ops.commit('日本語のコミット');
 
     expect(result.oid).toMatch(/^[0-9a-f]{40}$/);
-    expect(result.statusSeq).toBeGreaterThan(seqBefore);
+    expect(result.revs.status).toBeGreaterThan(before.status);
+    // コミットの後の反映（#10 → #2 → #3）: 一覧も取り直し、履歴は古くなったことだけを伝える
+    expect(result.revs.branches).toBeGreaterThan(before.branches);
+    expect(result.revs.log).toBeGreaterThan(before.log);
     expect(session.getStatusSummary().counts.total).toBe(0);
   });
 
@@ -286,33 +258,36 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     const ops = new SessionOperations(session);
     await ops.stage({ kind: 'all' });
     await ops.commit('init');
-    await git(dir, ['branch', 'feature']);
+    await runGit(dir, ['branch', 'feature']);
     const before = commandLog.size;
+    const revsBefore = session.revisions;
 
     const result = await ops.switchBranch('feature');
 
     expect(session.snapshot?.head.branch).toBe('feature');
-    expect(result.statusSeq).toBe(session.statusSeq);
-    expect(result.branchesRefreshed).toBe(false);
+    expect(result.revs).toEqual(session.revisions);
+    // 一覧は取り直していない（世代が進まない）
+    expect(result.revs.branches).toBe(revsBefore.branches);
+    expect(result.revs.status).toBeGreaterThan(revsBefore.status);
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args[0]).sort()).toEqual(['status', 'switch']);
+    expect(added.map((e) => logLabel(e)[0]).sort()).toEqual(['status', 'switch']);
   });
 
   it('リモートブランチの取り出しはブランチ一覧も取り直す（対応表 #47 → #2 → #3）', async () => {
     // 疑似リモート（もう 1 つの使い捨てリポジトリ）に feature/x を用意する
-    const remoteDir = join(TEST_ROOT, randomBytes(8).toString('hex'));
+    const remoteDir = tempDirFor('core-op-tests');
     await mkdir(remoteDir, { recursive: true });
-    await git(remoteDir, ['init', '--initial-branch=main']);
-    await git(remoteDir, ['config', 'user.name', 'T']);
-    await git(remoteDir, ['config', 'user.email', 't@example.invalid']);
+    await runGit(remoteDir, ['init', '--initial-branch=main']);
+    await runGit(remoteDir, ['config', 'user.name', 'T']);
+    await runGit(remoteDir, ['config', 'user.email', 't@example.invalid']);
     await writeFile(join(remoteDir, 'u.txt'), 'x', 'utf8');
-    await git(remoteDir, ['add', '-A']);
-    await git(remoteDir, ['commit', '-m', 'upstream init']);
-    await git(remoteDir, ['switch', '-c', 'feature/x']);
+    await runGit(remoteDir, ['add', '-A']);
+    await runGit(remoteDir, ['commit', '-m', 'upstream init']);
+    await runGit(remoteDir, ['switch', '-c', 'feature/x']);
     await writeFile(join(remoteDir, 'f.txt'), 'from feature', 'utf8');
-    await git(remoteDir, ['add', '-A']);
-    await git(remoteDir, ['commit', '-m', 'feature work']);
-    await git(remoteDir, ['switch', 'main']);
+    await runGit(remoteDir, ['add', '-A']);
+    await runGit(remoteDir, ['commit', '-m', 'feature work']);
+    await runGit(remoteDir, ['switch', 'main']);
 
     try {
       await write('a.txt', 'x');
@@ -320,27 +295,26 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
       const ops = new SessionOperations(session);
       await ops.stage({ kind: 'all' });
       await ops.commit('init');
-      await git(dir, ['remote', 'add', 'origin', remoteDir]);
-      await git(dir, ['fetch', 'origin']);
+      await runGit(dir, ['remote', 'add', 'origin', remoteDir]);
+      await runGit(dir, ['fetch', 'origin']);
       const before = commandLog.size;
+      const revsBefore = session.revisions;
 
       const result = await ops.switchToRemoteBranch('origin/feature/x');
 
       expect(session.snapshot?.head.branch).toBe('feature/x');
-      expect(result.branchesRefreshed).toBe(true);
+      expect(result.revs.branches).toBeGreaterThan(revsBefore.branches);
       // 一覧を取り直しているので、更新ボタンを押さなくても新しいローカル枝が見える
       const local = session.branches.find((b) => !b.isRemote && b.shortName === 'feature/x');
       expect(local?.upstream).toBe('origin/feature/x');
       const added = commandLog.recent(10).slice(0, commandLog.size - before);
-      expect(added.map((e) => e.args.join(' ')).sort()).toEqual([
+      expect(added.map((e) => logLabel(e).join(' ')).sort()).toEqual([
         'for-each-ref',
         'status',
         'switch --track',
       ]);
     } finally {
-      await rm(remoteDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
-        () => undefined,
-      );
+      await removeDir(remoteDir);
     }
   });
 
@@ -355,11 +329,11 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     const result = await ops.createBranch('feature', 'main');
 
     expect(session.snapshot?.head.branch).toBe('feature');
-    expect(result.statusSeq).toBe(session.statusSeq);
+    expect(result.revs).toEqual(session.revisions);
     // 作ったブランチは #3 の結果にしか現れない。取り直さないと一覧に出ないまま印だけが消える
     expect(session.branches.some((b) => !b.isRemote && b.shortName === 'feature')).toBe(true);
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args[0]).sort()).toEqual(['for-each-ref', 'status', 'switch']);
+    expect(added.map((e) => logLabel(e)[0]).sort()).toEqual(['for-each-ref', 'status', 'switch']);
   });
 
   it('マージが競合で失敗したら、例外を投げる前に status を取り直す（対応表 #35 → #2）', async () => {
@@ -388,7 +362,7 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     expect(session.getStatusPage(0, 50, { group: 'changes' }).entries.map((e) => e.path)).toEqual(['a.txt']);
     // 失敗の後始末は #2 だけ（枝の先端は動いていないので #3 は打たない）
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    expect(added.map((e) => e.args[0]).sort()).toEqual(['merge', 'status']);
+    expect(added.map((e) => logLabel(e)[0]).sort()).toEqual(['merge', 'status']);
   });
 
   it('明示パスの上限を超えたら拒否する', async () => {
@@ -401,11 +375,14 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
   });
 
   it('スナップショット未取得なら操作を拒否する', async () => {
-    const session = await manager.open(dir);
-    const fake = Object.create(Object.getPrototypeOf(session) as object) as typeof session;
-    Object.defineProperty(fake, 'snapshot', { get: () => null });
-    const ops = new SessionOperations(fake);
+    // タブを立てただけ（対応表 #1 だけ）で、一覧はまだ取っていないセッション
+    const session = await manager.create(dir);
+    expect(session.loaded).toBe(false);
+    const ops = new SessionOperations(session);
+    const before = commandLog.size;
     await expect(ops.stage({ kind: 'all' })).rejects.toBeInstanceOf(NoSnapshotError);
+    // 断っただけで、git は 1 度も打っていない（失敗の後始末でも取り直さない）
+    expect(commandLog.size).toBe(before);
   });
 
   it('確認が必要な操作を正しく判定する', () => {
@@ -415,7 +392,6 @@ describe('SessionOperations (対応表 #5〜#11 の統合)', () => {
     expect(SessionOperations.confirmationFor('commit', { amend: true })).toBe('amend-pushed-commit');
     // 破棄の確認は 1 種類だけ（#8 の廃止に伴い、ステージ済みの有無で変えない）
     expect(SessionOperations.confirmationFor('discard')).toBe('discard-changes');
-    expect(SessionOperations.confirmationFor('discard', { hasStaged: true })).toBe('discard-changes');
     expect(SessionOperations.confirmationFor('deleteUntracked')).toBe('delete-untracked');
   });
 

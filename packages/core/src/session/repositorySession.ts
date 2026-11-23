@@ -1,7 +1,4 @@
 import {
-  GitCancelledError,
-  GitCommandError,
-  GitNotFoundError,
   getCommitFileDiff,
   getCommitFiles,
   getFileDiff,
@@ -15,46 +12,46 @@ import {
   listRemotes,
   listStashes,
   readConflictFile,
-  readConflictText,
   readUserIdentity,
   resolveRepository,
   setLocalUserIdentity,
-  writeConflictText,
   type BranchRef,
   type CommitFileChange,
   type CommitSummary,
   type ConflictFile,
-  type ConflictParse,
   type DiffSide,
   type FileDiff,
+  type GitActivity,
+  type GitCommandKind,
   type GitContext,
+  type GitObserver,
   type StashEntry,
   type StatusSnapshot,
-  type TextLine,
   type UserIdentity,
 } from '@feathertree/git';
-import type { CommandLog } from '@feathertree/base-core';
+import { SerialQueue, type CommandLog } from '@feathertree/base-core';
 import { gitSshEnv, sshKeyFor } from '../env/sshCommand.js';
-import { mapGitOutput, type MappedError } from '../policy/errorMapping.js';
+import { createGitObserver } from '../diagnostics/gitObserver.js';
+import { toMappedError } from '../policy/errorMapping.js';
 import { redactUrl } from '../policy/redactUrl.js';
 import type { AppSettings } from '../settings/schema.js';
 import { pageEntries, type StatusFilter, type StatusPage, type StatusSummary } from './statusView.js';
 import { buildScriptIndex, type ScriptIndex } from './scriptIndex.js';
 import { buildUnityView, unityConflictToken, type UnityView } from './unityView.js';
-import { resolveUnityConflict } from './unityConflict.js';
+import { unityConflictWrite } from './unityConflict.js';
 import type { ConflictSide } from '@feathertree/unity';
 import { buildExcelComparison, excelToken, type ExcelComparison } from './excelView.js';
 import { isExcelPath, listExcelFiles, type ExcelFileList } from './excelFiles.js';
-import { resolveExcelConflict, type ExcelResolveRequest } from './excelConflict.js';
+import { excelConflictWrite, type ExcelResolveRequest } from './excelConflict.js';
+import type { ConflictTarget } from './conflict/gate.js';
+import { OwnWrites } from './conflict/overwrite.js';
+import { writeConflict, type ConflictExecuted, type ConflictWrite, type ConflictWriteOptions } from './conflict/writer.js';
 import { DEFAULT_LIMITS as DEFAULT_EXCEL_LIMITS } from '@feathertree/excel';
+import { OPERATION_EFFECTS, type OperationName } from './effects.js';
+import { SliceClock, isHeldSlice, type HeldSlice, type Revisions, type SessionChange, type SliceName } from './slices.js';
 
 /** パッチ適用のために diff を取り直すときの行数上限（設定の上限値と同じ）。 */
 const PATCH_MAX_LINES = 200000;
-
-/** コマンドログとコマンドバーに出す短縮ハッシュ。40 文字を並べても読めない。 */
-function shortOid(oid: string): string {
-  return oid.slice(0, 7);
-}
 
 /**
  * git の実行が「今まさに走っている」ことの通知。
@@ -64,8 +61,15 @@ export interface CommandStart {
   readonly sessionId: string;
   /** 開始と終了を突き合わせるための識別子。セッション内で一意。 */
   readonly opId: string;
-  /** コマンドログと同じ短いラベル（['fetch', 'origin'] など）。 */
+  /** コマンドログと同じ短い見出し（['fetch', 'origin'] など）。実際の引数ではない。 */
   readonly args: readonly string[];
+  /** git の実行なら、読み取りか書き込みか。git ではない作業（作業ツリーの直接読み書き）では無い。 */
+  readonly kind?: GitCommandKind;
+  /**
+   * タブの読み込み帯の扱い。git の実行なら記述子のもの、git ではない作業なら「読むだけか」で決まる。
+   * `view` は選択やスクロールに伴う読み取りで、帯を出さない。
+   */
+  readonly activity?: GitActivity;
 }
 
 export interface SessionDeps {
@@ -85,9 +89,37 @@ export interface SessionDeps {
    */
   readonly onCommandStart?: (event: CommandStart) => void;
   readonly onCommandEnd?: (opId: string) => void;
+  /**
+   * 断面の世代が進んだことの通知（操作・更新 1 つにつき 1 回）。main はこれを renderer へ送る。
+   * renderer は世代を見て、自分が出している断面だけを読み直す（docs/08-refactor-plan.md 4.4）。
+   */
+  readonly onSessionChange?: (sessionId: string, change: SessionChange) => void;
 }
 
-export type SessionChange = 'status' | 'branches' | 'remotes' | 'log';
+/**
+ * 操作の手続きの中から使う口（`RepositorySession.execute` が渡す）。
+ *
+ * ほとんどの操作は git を打つだけで、これを使わない（取り直しは効果表に従ってセッションが行う）。
+ * 手続きの途中で最新の状態が要る操作（stash の展開の後の揃え直し）だけが使う。
+ */
+export interface OperationStep {
+  /**
+   * 手続きの途中で断面を取り直す。取り直した断面は、操作の終わりにもう一度は取り直さない
+   * （効果表に書いてあっても）。この後でさらに git が状態を変えたら、もう一度これを呼ぶこと。
+   */
+  refresh(slices: readonly HeldSlice[]): Promise<void>;
+  /**
+   * 何も変えずに終わったことを伝える（対象が 0 件だった、など）。成功の後始末（取り直し）を省く。
+   * git を 1 度も打っていないのに status だけ取り直す、ということを避ける。
+   */
+  unchanged(): void;
+}
+
+/** `execute` の結果。操作の値と、後始末まで済んだ時点の世代。 */
+export interface Executed<T> {
+  readonly value: T;
+  readonly revs: Revisions;
+}
 
 /**
  * タブ 1 つ = セッション 1 つ。
@@ -102,12 +134,30 @@ export class RepositorySession {
   #gitDir = '';
 
   #status: StatusSnapshot | null = null;
-  /** スナップショットの世代番号。renderer が古い応答を捨てるために使う。 */
-  #statusSeq = 0;
   #branches: readonly BranchRef[] = [];
   #remotes: readonly string[] = [];
-  /** track() が発行する opId の連番。 */
+
+  /** 断面ごとの世代（slices.ts）。renderer はこれを見て、古くなった表示だけを読み直す。 */
+  readonly #clock = new SliceClock();
+  /**
+   * 状態を変える仕事（操作・断面の取り直し）の列。**セッションごとに 1 本で、1 つずつ順に走る。**
+   * 読み取り（diff・履歴など）は列を通さず、並行のまま。
+   */
+  readonly #queue = new SerialQueue();
+  /**
+   * status を取りに行った順の番号と、いま持っているスナップショットの番号。
+   * 遅れて返った古い結果で、新しいスナップショットを上書きしないために使う。
+   */
+  #statusTicket = 0;
+  #statusApplied = 0;
+  /** 変化の通知をまとめている間に進んだ断面。列の仕事 1 つにつき 1 回だけ通知するため。 */
+  #batch: Set<SliceName> | null = null;
+  /** 開始の通知に付ける opId の連番（git の実行と、git ではない作業で共有）。 */
   #opSeq = 0;
+  /** 走っている git の runId → opId（終了の通知で同じ opId を返すため）。 */
+  readonly #runOps = new Map<number, string>();
+  /** この文脈で走る git の観測の口（#createObserver）。 */
+  readonly #observe: GitObserver;
 
   /**
    * Unity モードのビュー（決定 32）。**セッションあたり 1 件だけ**持つ。
@@ -116,8 +166,11 @@ export class RepositorySession {
    * それだけでヒープが数百 MB になるため（F-1）。別のファイルを選んだ時点で捨てる。
    */
   #unityView: UnityView | null = null;
-  /** Unity の書き出しで最後に書いた中身の指紋（パスごと）。同じなら次の書き出しで上書きの確認を出さない。 */
-  readonly #unityWritten = new Map<string, string>();
+  /**
+   * 未マージの解消（テキスト・CSV・ブック・Unity）で最後に書いた中身の指紋（パスごと。conflict/overwrite.ts）。
+   * 同じなら次の書き出しで上書きの確認を出さない。以前は Unity だけが持っていた（論点 8 で Excel も揃えた）。
+   */
+  readonly conflictWrites = new OwnWrites();
 
   /**
    * guid -> スクリプト名 / Prefab 名（要件 11）。**セッションの間は持ち続ける。**
@@ -126,6 +179,10 @@ export class RepositorySession {
    * 作るのに数千ファイルを読むので、モードを行き来するたびに作り直したくない。
    */
   #scriptIndex: ScriptIndex | null = null;
+  /** 索引を作り直した回数。Unity のビューには名前が焼き付くので、キャッシュの鍵に含める。 */
+  #scriptIndexVersion = 0;
+  /** いまの Unity のビューを作ったときの索引の版。 */
+  #unityViewIndexVersion = 0;
 
   /**
    * Excel 差分の比較（決定 33）。**セッションあたり 1 件だけ**持つ（Unity と同じ理由）。
@@ -143,6 +200,7 @@ export class RepositorySession {
     this.id = id;
     this.#root = root;
     this.#deps = deps;
+    this.#observe = this.#createObserver();
   }
 
   get root(): string {
@@ -153,8 +211,17 @@ export class RepositorySession {
     return this.#gitDir;
   }
 
-  get statusSeq(): number {
-    return this.#statusSeq;
+  /** 断面ごとの世代。 */
+  get revisions(): Revisions {
+    return this.#clock.current;
+  }
+
+  /**
+   * 作業ツリーと index の中身の世代。ファイルの中身を読んで作るもの（Unity のビュー・Excel の比較）の鍵。
+   * アプリが作業ツリーへ書くたび、および status を取り直すたびに進む。
+   */
+  get worktreeRev(): number {
+    return this.#clock.of('worktree');
   }
 
   get branches(): readonly BranchRef[] {
@@ -165,6 +232,10 @@ export class RepositorySession {
     return this.#remotes;
   }
 
+  /**
+   * 断面の世代が進んだことの通知。列の仕事（操作・更新）1 つにつき 1 回だけ出る。
+   * 戻り値を呼ぶと購読をやめる。
+   */
   onChange(listener: (change: SessionChange) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -183,7 +254,9 @@ export class RepositorySession {
    * （docs/00-decisions.md やらないこと）。
    */
   async resolve(signal?: AbortSignal): Promise<void> {
-    const location = await resolveRepository(this.context(signal));
+    // ルート解決は記録しない（docs/01-architecture.md「記録しない実行」。セッションが立つ前の確認で、
+    // 復元の失敗だけは sessionManager が記録する）ので、観測の口を載せない文脈で打つ
+    const location = await resolveRepository(this.#baseContext(signal));
     this.#root = location.root;
     this.#gitDir = location.gitDir;
   }
@@ -199,31 +272,150 @@ export class RepositorySession {
   /** 未取得なら一覧を取得する。取得済みなら git を 1 度も実行しない。 */
   async ensureLoaded(signal?: AbortSignal): Promise<void> {
     if (this.loaded) return;
-    await this.refreshStatus(signal);
-    await this.refreshBranches(signal);
-    await this.refreshRemotes(signal);
+    await this.#queue.run(() =>
+      this.#batched(async () => {
+        // 待っている間に、先に並んでいた仕事が読み込みを済ませていることがある
+        if (this.loaded) return;
+        await this.#refetch(['status', 'branches', 'remotes'], signal);
+      }),
+    );
+  }
+
+  /**
+   * 断面を取り直す（手動の更新・ウィンドウ復帰）。操作と同じ列に並ぶので、走っている操作の途中の状態を
+   * 拾って、操作の後の取り直しを上書きすることが無い。
+   *
+   * 対応表 #2（status）/ #3（branches）/ #4（remotes）。
+   */
+  refresh(slices: readonly HeldSlice[], signal?: AbortSignal): Promise<Revisions> {
+    return this.#queue.run(() =>
+      this.#batched(async () => {
+        await this.#refetch(slices, signal);
+        return this.revisions;
+      }),
+    );
   }
 
   /** 対応表 #2。ウィンドウ復帰時と手動更新のみが入口。 */
   async refreshStatus(signal?: AbortSignal): Promise<void> {
-    const settings = this.#deps.settings();
-    this.#status = await this.track(['status'], () =>
-      getStatus(this.context(signal), { noRenames: settings.noRenames }),
-    );
-    this.#statusSeq += 1;
-    this.#emit('status');
+    await this.refresh(['status'], signal);
   }
 
   /** 対応表 #3。 */
   async refreshBranches(signal?: AbortSignal): Promise<void> {
-    this.#branches = await this.track(['for-each-ref'], () => listBranches(this.context(signal)));
-    this.#emit('branches');
+    await this.refresh(['branches'], signal);
   }
 
   /** 対応表 #4。 */
   async refreshRemotes(signal?: AbortSignal): Promise<void> {
-    this.#remotes = await this.track(['remote'], () => listRemotes(this.context(signal)));
-    this.#emit('remotes');
+    await this.refresh(['remotes'], signal);
+  }
+
+  /**
+   * 操作を実行する（docs/08-refactor-plan.md 4.4）。**書き込みはすべてここを通す。**
+   *
+   *   1. セッションの列に並ぶ（前の操作・更新が終わってから始まる）
+   *   2. `run` を実行する（git を打つ。取り直しは書かない）
+   *   3. 効果表（effects.ts）に従って、古くなった断面の世代を進める。中身を持っている断面は取り直す
+   *      ——成功なら `onSuccess`、失敗なら `onFailure`（失敗のときは取り直しに失敗しても黙って諦め、
+   *      **元の失敗をそのまま返す**。利用者が読むべきなのは git の言い分）
+   *   4. 変化を 1 回だけ通知する
+   *
+   * @returns `run` の値と、後始末まで済んだ時点の世代。
+   */
+  execute<T>(
+    name: OperationName,
+    run: (step: OperationStep) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<Executed<T>> {
+    const effect = OPERATION_EFFECTS[name];
+    return this.#queue.run(() =>
+      this.#batched(async () => {
+        const fresh = new Set<SliceName>();
+        let unchanged = false;
+        const step: OperationStep = {
+          refresh: async (slices) => {
+            await this.#refetch(slices, signal);
+            for (const slice of slices) fresh.add(slice);
+          },
+          unchanged: () => {
+            unchanged = true;
+          },
+        };
+
+        let value: T;
+        try {
+          value = await run(step);
+        } catch (err) {
+          // 失敗の後始末では、途中で取り直した断面も取り直す（どこで止まったか分からない）
+          await this.#settle(effect.onFailure, signal).catch(() => undefined);
+          throw err;
+        }
+        if (!unchanged) {
+          await this.#settle(
+            effect.onSuccess.filter((slice) => !fresh.has(slice)),
+            signal,
+          );
+        }
+        return { value, revs: this.revisions };
+      }),
+    );
+  }
+
+  /** 古くなった断面を片付ける。中身を持っているものは取り直し、持っていないものは世代だけを進める。 */
+  async #settle(slices: readonly SliceName[], signal?: AbortSignal): Promise<void> {
+    const held = slices.filter(isHeldSlice);
+    for (const slice of slices) {
+      if (!isHeldSlice(slice)) this.#advance(slice);
+    }
+    await this.#refetch(held, signal);
+  }
+
+  /** 中身を持っている断面を取り直す。**列の中からだけ呼ぶ**（列を通さない）。 */
+  async #refetch(slices: readonly HeldSlice[], signal?: AbortSignal): Promise<void> {
+    // 順番は #2 → #3 → #4 に固定する（対応表の例外表の書き方と揃える。指定の順には依らない）
+    if (slices.includes('status')) {
+      const ticket = ++this.#statusTicket;
+      const settings = this.#deps.settings().preferences;
+      const snapshot = await getStatus(this.context(signal), { noRenames: settings.noRenames });
+      // 後から取りに行ったものが先に入っていたら、古い結果では上書きしない
+      if (ticket > this.#statusApplied) {
+        this.#statusApplied = ticket;
+        this.#status = snapshot;
+        this.#advance('status');
+        // status が動いたなら、index か作業ツリーが動いている。中身を読んで作ったものは古い
+        this.#advance('worktree');
+      }
+    }
+    if (slices.includes('branches')) {
+      this.#branches = await listBranches(this.context(signal));
+      this.#advance('branches');
+    }
+    if (slices.includes('remotes')) {
+      this.#remotes = await listRemotes(this.context(signal));
+      this.#advance('remotes');
+    }
+  }
+
+  /** 断面の世代を進める。通知は列の仕事の終わりにまとめて出す。 */
+  #advance(slice: SliceName): void {
+    this.#clock.bump(slice);
+    // 作業ツリーの世代を鍵にしたキャッシュは、進んだ時点でもう使えない。抱えたままにしない
+    if (slice === 'worktree') this.#dropStaleViews();
+    if (this.#batch === null) this.#emit([slice]);
+    else this.#batch.add(slice);
+  }
+
+  /** 仕事 1 つぶんの変化をまとめて、終わりに 1 回だけ通知する。 */
+  async #batched<T>(run: () => Promise<T>): Promise<T> {
+    const batch = new Set<SliceName>();
+    this.#batch = batch;
+    try {
+      return await run();
+    } finally {
+      this.#batch = null;
+      if (batch.size > 0) this.#emit([...batch]);
+    }
   }
 
   /** renderer へ返すページ。IPC にパス配列を流さないための境界。 */
@@ -255,17 +447,17 @@ export class RepositorySession {
    */
   async getDiff(path: string, side: DiffSide, signal?: AbortSignal): Promise<FileDiff | null> {
     this.#releaseExcelUnless(path);
-    const settings = this.#deps.settings();
+    const settings = this.#deps.settings().preferences;
     const options = { contextLines: settings.diffContextLines, maxLines: settings.diffMaxLines };
 
     const entry = this.#status?.entries.find((e) => e.path === path);
     if (entry?.kind === 'untracked' && side !== 'staged') {
-      return this.track(['read-untracked', path], () =>
+      return this.activity(['read-untracked', path], () =>
         getUntrackedFileDiff(this.context(signal), path, options),
       );
     }
 
-    return this.track(['diff', path], () => getFileDiff(this.context(signal), path, side, options));
+    return getFileDiff(this.context(signal), path, side, options);
   }
 
   /**
@@ -277,8 +469,8 @@ export class RepositorySession {
    */
   async getConflict(path: string, signal?: AbortSignal): Promise<ConflictFile | null> {
     this.#releaseExcelUnless(path);
-    const settings = this.#deps.settings();
-    return this.track(['read-conflict', path], () =>
+    const settings = this.#deps.settings().preferences;
+    return this.activity(['read-conflict', path], () =>
       readConflictFile(this.context(signal), path, {
         contextLines: settings.diffContextLines,
         maxLines: settings.diffMaxLines,
@@ -287,28 +479,16 @@ export class RepositorySession {
   }
 
   /**
-   * 採用の直前に読み直す解析結果（表示用の組み替えをしない生の形）。
-   *
-   * diff の `getDiffForPatch` と同じ理由でここだけ別口にしてある。表示は行数上限で
-   * 切り詰められうるが、**書き戻す対象は欠けの無い全行**でなければならない。
+   * 未マージの解消の書き戻し（テキスト・CSV・ブック・Unity で共通の骨格。conflict/writer.ts）。
+   * 門（`assertConflictTarget`）を通った印の付いた要求だけを受け付ける。
    */
-  async readConflict(
-    path: string,
-    signal?: AbortSignal,
-  ): Promise<(ConflictParse & { readonly binary: boolean }) | null> {
-    return this.track(['read-conflict', path], () => readConflictText(this.context(signal), path));
-  }
-
-  /** 採用の結果を作業ツリーへ書き戻す（インデックスには触れない）。 */
-  async writeConflict(path: string, lines: readonly TextLine[], signal?: AbortSignal): Promise<void> {
-    return this.track(['write-conflict', path], () =>
-      writeConflictText(this.context(signal), path, lines),
-    );
+  writeConflict<S, T>(spec: ConflictWrite<S, T>, options: ConflictWriteOptions = {}): Promise<ConflictExecuted<T>> {
+    return writeConflict(this, spec, options);
   }
 
   /** パッチ生成に使う文脈行数。diff の取得と apply のフラグを揃えるために公開する。 */
   get diffContextLines(): number {
-    return this.#deps.settings().diffContextLines;
+    return this.#deps.settings().preferences.diffContextLines;
   }
 
   /**
@@ -318,29 +498,33 @@ export class RepositorySession {
    * 作れないので、ここだけ上限を大きく取る。文脈行数は表示と揃える
    * （揃えないと renderer が送ってきた hunk の添字と対応が取れない）。
    */
-  async getDiffForPatch(path: string, staged: boolean, signal?: AbortSignal): Promise<FileDiff | null> {
-    const settings = this.#deps.settings();
-    const options = { contextLines: settings.diffContextLines, maxLines: PATCH_MAX_LINES };
+  async getDiffForPatch(
+    path: string,
+    staged: boolean,
+    signal?: AbortSignal,
+    patch: { readonly bytewise?: boolean } = {},
+  ): Promise<FileDiff | null> {
+    const settings = this.#deps.settings().preferences;
+    // bytewise: パッチを組む直前の取り直しでは、出力のバイト列のままの写しも付ける（UTF-8 でないファイルを壊さない）
+    const options = { contextLines: settings.diffContextLines, maxLines: PATCH_MAX_LINES, bytewise: patch.bytewise === true };
 
     // 未追跡は表示と同じ合成 diff を返す。preamble が空なので
     // 呼び出し側の canBuildPatch が「パッチ生成不可」と正しく答えられる
     const entry = this.#status?.entries.find((e) => e.path === path);
     if (entry?.kind === 'untracked' && !staged) {
-      return this.track(['read-untracked', path], () =>
+      return this.activity(['read-untracked', path], () =>
         getUntrackedFileDiff(this.context(signal), path, options),
       );
     }
 
-    return this.track(['diff', path], () =>
-      getFileDiff(this.context(signal), path, staged ? 'staged' : 'unstaged', options),
-    );
+    return getFileDiff(this.context(signal), path, staged ? 'staged' : 'unstaged', options);
   }
 
   /**
    * Unity モードのビュー（決定 32）。
    *
-   * 鍵は**パス・ステージ側・status の世代**の 3 つ。`statusSeq` が進む（＝何かを
-   * ステージした、更新した）と作り直すので、古い座標のまま当てることが起きない。
+   * 鍵は**パス・ステージ側・作業ツリーの世代・索引の版**。世代が進む（＝何かをステージした、更新した、
+   * 作業ツリーへ書いた）と作り直すので、古い座標のまま当てることが起きない。
    */
   async getUnityView(path: string, staged: boolean, signal?: AbortSignal): Promise<UnityView> {
     this.#dropExcel();
@@ -349,14 +533,17 @@ export class RepositorySession {
       cached !== null &&
       cached.path === path &&
       cached.staged === staged &&
-      cached.statusSeq === this.#statusSeq
+      cached.worktreeRev === this.worktreeRev &&
+      this.#unityViewIndexVersion === this.#scriptIndexVersion
     ) {
       return cached;
     }
     // 先に捨てる。組み立てに失敗しても古いものが残らないようにする
     this.#unityView = null;
+    const indexVersion = this.#scriptIndexVersion;
     const view = await buildUnityView(this, path, staged, signal, this.#resolveGuid);
     this.#unityView = view;
+    this.#unityViewIndexVersion = indexVersion;
     return view;
   }
 
@@ -380,54 +567,44 @@ export class RepositorySession {
    * 自動では走らない（押したときだけ）ので、読み直しの重さは利用者が選んだ分だけに収まる。
    */
   async indexUnityScripts(signal?: AbortSignal): Promise<ScriptIndex> {
-    this.#scriptIndex = await this.track(['scan-meta'], () =>
+    this.#scriptIndex = await this.activity(['scan-meta'], () =>
       buildScriptIndex(this.#root, signal),
     );
-    // 既に組んだビューには古い名前が焼き付いているので、次の取得で作り直させる
-    this.#unityView = null;
+    // 既に組んだビューには古い名前が焼き付いている。索引の版はビューの鍵なので、次の取得で作り直される
+    this.#scriptIndexVersion += 1;
     return this.#scriptIndex;
   }
 
   /** トークンが今の未マージビューを指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */
   unityConflictByToken(path: string, token: string): UnityView | null {
     const cached = this.#unityView;
-    if (cached === null || cached.path !== path || cached.statusSeq !== this.#statusSeq) return null;
+    if (cached === null || cached.path !== path || cached.worktreeRev !== this.worktreeRev) return null;
     return unityConflictToken(cached) === token ? cached : null;
   }
 
-  /** 作業ツリーが、このアプリが前回書き出したものそのままか（上書きの確認を省いてよいか）。 */
-  isOwnUnityWrite(view: UnityView): boolean {
-    const fingerprint = view.conflict?.fingerprint ?? null;
-    return fingerprint !== null && this.#unityWritten.get(view.path) === fingerprint;
-  }
-
   /**
-   * Unity の GameObject 単位の解消を作業ツリーへ書き出す。index には触れない。
+   * Unity の GameObject 単位の解消を作業ツリーへ書き出す。index には触れない（共通の骨格。conflict/writer.ts）。
    *
-   * **書いたらビューのキャッシュを捨てる。** index を動かさないので status の世代は進まず、
-   * 世代を鍵にしたキャッシュのままだと、書く前の作業ツリーの指紋を持ち続ける。
+   * index を動かさないので status は変わらない。作業ツリーの世代だけが進み（効果表の `writeWorktree`）、
+   * 書く前の作業ツリーを読んで作ったビューは鍵が合わなくなる。
    */
   async resolveUnityConflict(
+    target: ConflictTarget,
     view: UnityView,
     choices: ReadonlyMap<string, ConflictSide>,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    try {
-      const written = await resolveUnityConflict(this, view, choices, signal);
-      this.#unityWritten.set(view.path, written);
-    } finally {
-      this.#unityView = null;
-    }
+    options: ConflictWriteOptions = {},
+  ): Promise<Revisions> {
+    const { revs } = await this.writeConflict(unityConflictWrite(target, view, choices), options);
+    return revs;
   }
 
   /**
-   * 未マージの比較（Excel・Unity）と、Unity の書き出しの記録を手放す。マージを取り消した（対応表 #51）ときに呼ぶ
-   * ——index の段が消えたので、どれも古い。
+   * このアプリが未マージの解消で書き出した記録を忘れる。マージを取り消した（対応表 #51）ときに呼ぶ
+   * ——マージ前に戻ったので、「前回の自分の書き出しと同じなら確認を省く」の根拠が無くなる。
+   * 抱えている比較（Excel・Unity）は、status を取り直した時点で作業ツリーの世代が進むので、ここでは触らない。
    */
-  releaseConflictViews(): void {
-    this.#dropExcel();
-    this.#unityView = null;
-    this.#unityWritten.clear();
+  forgetOwnWrites(): void {
+    this.conflictWrites.clear();
   }
 
   /** Unity モードを離れたときに持ち物を手放す（100MB を掴み続けない）。 */
@@ -443,12 +620,12 @@ export class RepositorySession {
   }
 
   /**
-   * Excel の比較（HEAD ↔ 作業ツリー）。鍵は**パスと status の世代**。
-   * 世代が進む（更新した・ウィンドウに戻った）と、HEAD 側（#49）から読み直す。
+   * Excel の比較（HEAD ↔ 作業ツリー）。鍵は**パスと作業ツリーの世代**。
+   * 世代が進む（更新した・ウィンドウに戻った・作業ツリーへ書いた）と、HEAD 側（#49）から読み直す。
    */
   async getExcelComparison(path: string, signal?: AbortSignal): Promise<ExcelComparison> {
     const cached = this.#excel;
-    if (cached !== null && cached.path === path && cached.statusSeq === this.#statusSeq) return cached;
+    if (cached !== null && cached.path === path && cached.worktreeRev === this.worktreeRev) return cached;
     // 先に捨てる。組み立てに失敗しても古いものが残らないようにする
     this.#excel = null;
     this.#unityView = null;
@@ -461,8 +638,8 @@ export class RepositorySession {
   /** トークンが今のキャッシュを指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */
   excelByToken(token: string): ExcelComparison | null {
     const cached = this.#excel;
-    // status の世代が進んだら、作業ツリーも HEAD も変わっているかもしれない。古い比較の行番号で答えない
-    if (cached === null || cached.statusSeq !== this.#statusSeq) return null;
+    // 世代が進んだら、作業ツリーも HEAD も変わっているかもしれない。古い比較の行番号で答えない
+    if (cached === null || cached.worktreeRev !== this.worktreeRev) return null;
     return excelToken(cached) === token ? cached : null;
   }
 
@@ -472,18 +649,20 @@ export class RepositorySession {
   }
 
   /**
-   * Excel のコンフリクトを採用して作業ツリーへ書き戻す（決定 34）。index には触れない。
+   * Excel のコンフリクトを採用して作業ツリーへ書き戻す（決定 34）。index には触れない（共通の骨格。conflict/writer.ts）。
    *
-   * **書いたら比較のキャッシュを捨てる。** index を動かさないので status の世代は進まず、
-   * 世代を鍵にしたキャッシュのままだと、書く前の比較を返し続ける。
+   * index を動かさないので status は変わらない。作業ツリーの世代だけが進み（効果表の `writeWorktree`。
+   * 失敗でも進む——書きかけ・照合で食い違った比較を残さない）、書く前の比較は鍵が合わなくなる。
    */
-  async resolveExcelConflict(view: ExcelComparison, request: ExcelResolveRequest, signal?: AbortSignal): Promise<void> {
-    try {
-      await resolveExcelConflict(this, view, request, DEFAULT_EXCEL_LIMITS.maxFileBytes, signal);
-    } finally {
-      // 失敗しても捨てる（書きかけ・照合で食い違った比較を残さない）
-      this.#dropExcel();
-    }
+  async resolveExcelConflict(
+    target: ConflictTarget,
+    view: ExcelComparison,
+    request: ExcelResolveRequest,
+    options: ConflictWriteOptions = {},
+  ): Promise<Revisions> {
+    const spec = excelConflictWrite(this, target, view, request, DEFAULT_EXCEL_LIMITS.maxFileBytes, options.signal);
+    const { revs } = await this.writeConflict(spec, options);
+    return revs;
   }
 
   /** 差分モードで Excel 以外のファイルを見たら、抱えているブックを手放す。 */
@@ -500,28 +679,36 @@ export class RepositorySession {
     this.#excelGen += 1;
   }
 
+  /**
+   * 作業ツリーの世代が進んだときに、その世代を鍵にしたキャッシュを手放す（`#advance` から呼ぶ）。
+   * 鍵が合わなくなった時点でもう使えないので、次に見るまで数百 MB を抱えたままにしない。
+   * **キャッシュを捨てる処理はここ 1 か所。** 操作ごとに「書いたら捨てる」を書かない。
+   */
+  #dropStaleViews(): void {
+    if (this.#unityView !== null && this.#unityView.worktreeRev !== this.worktreeRev) this.#unityView = null;
+    if (this.#excel !== null && this.#excel.worktreeRev !== this.worktreeRev) this.#dropExcel();
+  }
+
   /* ---------------------------------------------------------------- コミットログ */
 
   /** 対応表 #20。範囲は設定 `logCurrentBranchOnly`（オフなら `--all`、オンなら HEAD）。 */
   async getLogPage(skip: number, signal?: AbortSignal): Promise<CommitSummary[]> {
-    const settings = this.#deps.settings();
-    return this.track(['log'], () =>
-      getLog(this.context(signal), {
-        maxCount: settings.logPageSize,
-        skip,
-        scope: settings.logCurrentBranchOnly ? 'head' : 'all',
-      }),
-    );
+    const settings = this.#deps.settings().preferences;
+    return getLog(this.context(signal), {
+      maxCount: settings.logPageSize,
+      skip,
+      scope: settings.logCurrentBranchOnly ? 'head' : 'all',
+    });
   }
 
   /** 対応表 #50: HEAD のメッセージ全文（amend の初期値）。コミットが無ければ null。 */
   async getHeadMessage(signal?: AbortSignal): Promise<string | null> {
-    return this.track(['log', '-1'], () => getHeadMessage(this.context(signal)));
+    return getHeadMessage(this.context(signal));
   }
 
   /** 対応表 #21: コミットの変更ファイル一覧。マージコミットでは空になる（git の既定）。 */
   async getCommitFiles(oid: string, signal?: AbortSignal): Promise<CommitFileChange[]> {
-    return this.track(['show', shortOid(oid)], () => getCommitFiles(this.context(signal), oid));
+    return getCommitFiles(this.context(signal), oid);
   }
 
   /**
@@ -529,13 +716,11 @@ export class RepositorySession {
    * 文脈行数と行数上限は作業ツリーの diff（#18 / #19）と同じ設定に従う。
    */
   async getCommitDiff(oid: string, path: string, signal?: AbortSignal): Promise<FileDiff | null> {
-    const settings = this.#deps.settings();
-    return this.track(['show', shortOid(oid), path], () =>
-      getCommitFileDiff(this.context(signal), oid, path, {
-        contextLines: settings.diffContextLines,
-        maxLines: settings.diffMaxLines,
-      }),
-    );
+    const settings = this.#deps.settings().preferences;
+    return getCommitFileDiff(this.context(signal), oid, path, {
+      contextLines: settings.diffContextLines,
+      maxLines: settings.diffMaxLines,
+    });
   }
 
   /* ---------------------------------------------------------------- stash（決定 31） */
@@ -549,7 +734,7 @@ export class RepositorySession {
    * **見えているモードに入った瞬間に初めて取る**。
    */
   async listStashes(signal?: AbortSignal): Promise<StashEntry[]> {
-    return this.track(['stash', 'list'], () => listStashes(this.context(signal)));
+    return listStashes(this.context(signal));
   }
 
   /**
@@ -560,9 +745,7 @@ export class RepositorySession {
    * 「参照の渡し方」）。
    */
   async getStashFiles(oid: string, signal?: AbortSignal): Promise<CommitFileChange[]> {
-    return this.track(['stash', 'show', shortOid(oid)], () =>
-      getStashFiles(this.context(signal), oid),
-    );
+    return getStashFiles(this.context(signal), oid);
   }
 
   /**
@@ -577,14 +760,12 @@ export class RepositorySession {
     fromUntracked: boolean,
     signal?: AbortSignal,
   ): Promise<FileDiff | null> {
-    const settings = this.#deps.settings();
-    return this.track(['diff', shortOid(oid), path], () =>
-      getStashFileDiff(this.context(signal), oid, path, {
-        contextLines: settings.diffContextLines,
-        maxLines: settings.diffMaxLines,
-        fromUntracked,
-      }),
-    );
+    const settings = this.#deps.settings().preferences;
+    return getStashFileDiff(this.context(signal), oid, path, {
+      contextLines: settings.diffContextLines,
+      maxLines: settings.diffMaxLines,
+      fromUntracked,
+    });
   }
 
   /**
@@ -594,7 +775,7 @@ export class RepositorySession {
    * 世代番号にも触れない。SessionOperations ではなくこちら側に置いているのはそのため。
    */
   async getCommitIdentity(signal?: AbortSignal): Promise<UserIdentity> {
-    return this.track(['config', 'user.name'], () => readUserIdentity(this.context(signal)));
+    return readUserIdentity(this.context(signal));
   }
 
   /**
@@ -613,9 +794,7 @@ export class RepositorySession {
     for (const key of ['name', 'email'] as const) {
       const value = patch[key];
       if (value === undefined) continue;
-      await this.track(['config', 'user.' + key], () =>
-        setLocalUserIdentity(this.context(signal), key, value),
-      );
+      await setLocalUserIdentity(this.context(signal), key, value);
     }
   }
 
@@ -625,8 +804,17 @@ export class RepositorySession {
    * env は毎回 settings から作り直す。文脈はコマンドごとに組み立てられるので、
    * **SSH 鍵の設定を変えたら次の git から効く**（アプリの再起動もセッションの張り直しも要らない）。
    * 鍵は**このリポジトリに登録されたもの**だけを見る（決定 13 の 2026-09-19 改定 2）。
+   *
+   * **観測の口（#observe）を必ず載せる。** この文脈で走る git はすべて、spawn の 1 か所から
+   * 実行ログへ記録され、開始と終了がコマンドバーへ通知される（決定 16 の透明性）。
+   * 操作を足すたびに記録や通知を書き足す必要は無い。
    */
   context(signal?: AbortSignal): GitContext {
+    return { ...this.#baseContext(signal), observe: this.#observe };
+  }
+
+  /** 観測の口を載せない文脈。記録しない実行（ルート解決 #1）だけが使う。 */
+  #baseContext(signal?: AbortSignal): GitContext {
     const env = gitSshEnv(
       this.#deps.sshPath ?? null,
       sshKeyFor(this.#deps.settings(), this.#root),
@@ -641,17 +829,50 @@ export class RepositorySession {
   }
 
   /**
-   * 実行を必ずコマンドログへ記録する。透明性の担保（決定 16）。
-   * 読み取りだけでなく**書き込み操作もここを通す**（SessionOperations から使う）。
-   *
-   * **全 git 実行が通る唯一の関門**なので、実行中の通知もここだけで行う。
-   * 操作を足すたびに通知を書き足す必要は無い。
-   * 唯一の例外はルート解決（対応表 #1）で、セッションが立つ前なので通らない。
+   * git の実行の観測（diagnostics/gitObserver.ts）。開始で実行中の通知、終了で実行ログへの記録と終了の通知。
+   * 実行ログの引数は**実際に渡した引数そのもの**（前置オプションを含む）で、見出しは記述子のもの。
+   * URL の資格情報は記録する前に伏せる（診断 §11 残存指摘。fetch / pull / push の stderr に出ることがある）。
    */
-  async track<T>(args: readonly string[], run: () => Promise<T>): Promise<T> {
+  #createObserver(): GitObserver {
+    return createGitObserver({
+      commandLog: this.#deps.commandLog,
+      scope: this.id,
+      onStart: (event, label) => {
+        const opId = this.#nextOpId();
+        this.#runOps.set(event.runId, opId);
+        this.#deps.onCommandStart?.({
+          sessionId: this.id,
+          opId,
+          args: label,
+          ...(event.meta === null ? {} : { kind: event.meta.kind, activity: event.meta.activity }),
+        });
+      },
+      onEnd: (end) => {
+        const opId = this.#runOps.get(end.runId);
+        if (opId === undefined) return;
+        this.#runOps.delete(end.runId);
+        this.#deps.onCommandEnd?.(opId);
+      },
+    });
+  }
+
+  /**
+   * **git ではない作業**（作業ツリーの直接読み書き・.meta の走査）を実行ログへ記録する。
+   *
+   * git の実行は観測の口が記録するので、ここを通さない（通すと二重に載る）。
+   * ここに来るのは `read-untracked` / `read-conflict` / `write-conflict` / `read-worktree` /
+   * `write-worktree` / `scan-meta` のように、git を起動せずにファイルを読み書きするものだけ。
+   * それでも実行ログとコマンドバーに出すのは、利用者から見れば「何かを読んでいる」のは同じだから。
+   */
+  async activity<T>(args: readonly string[], run: () => Promise<T>): Promise<T> {
     const startedAt = Date.now();
-    const opId = this.id + ':' + String(++this.#opSeq);
-    this.#deps.onCommandStart?.({ sessionId: this.id, opId, args });
+    const opId = this.#nextOpId();
+    /*
+     * 読み込み帯の扱い。作業ツリーを読むだけのもの（`read-…`）は、選択に伴う読み取りと同じ `view`。
+     * 書き込みと走査（`write-…` / `scan-meta`）は `state`。renderer は見出しの文字列を照合せず、これだけを見る。
+     */
+    const activity: GitActivity = args[0]?.startsWith('read-') === true ? 'view' : 'state';
+    this.#deps.onCommandStart?.({ sessionId: this.id, opId, args, activity });
     try {
       const result = await run();
       this.#deps.commandLog.add({
@@ -665,14 +886,8 @@ export class RepositorySession {
       return result;
     } catch (err) {
       const mapped = toMappedError(err);
-      /*
-       * fetch/pull/push はここを通る唯一の関門（track() のコメント参照）。git の stderr には
-       * リモート URL が現れることがあり、利用者が資格情報埋め込み URL
-       * （`https://user:TOKEN@host/...`）を remote に設定していれば平文で残る（診断 §11 残存指摘）。
-       * クローン（cloneRunner.ts）と同じ理由でコマンドログに渡す前に redactUrl を通す。
-       * redactUrl は冪等（既に *** に置換済みの文字列を渡しても変化しない）なので、
-       * クローンの生ログ等、別経路で既に一度適用されていても二重適用で壊れない。
-       */
+      // 作業ツリーの読み書きの失敗の文面にもパスが入るだけで URL は入らないはずだが、git の実行と同じく伏せておく
+      // （redactUrl は冪等）
       this.#deps.commandLog.add({
         cwd: this.#root,
         args,
@@ -687,29 +902,20 @@ export class RepositorySession {
     }
   }
 
-  #emit(change: SessionChange): void {
-    for (const listener of this.#listeners) listener(change);
+  #nextOpId(): string {
+    return this.id + ':' + String(++this.#opSeq);
   }
-}
 
-/** git 層の例外を UI 向けの構造へ写す。core が Result への変換点を持つ。 */
-export function toMappedError(err: unknown): MappedError {
-  if (err instanceof GitNotFoundError) {
-    return {
-      kind: 'git-not-found',
-      message: 'git を実行できませんでした。Git for Windows を導入してください。',
-      detail: err.gitPath,
-    };
+  #emit(changed: readonly SliceName[]): void {
+    const change: SessionChange = { revs: this.revisions, changed };
+    const notify = this.#deps.onSessionChange;
+    const listeners = notify === undefined ? [...this.#listeners] : [...this.#listeners, (c: SessionChange) => notify(this.id, c)];
+    for (const listener of listeners) {
+      try {
+        listener(change);
+      } catch {
+        // 通知先の不具合で、操作や更新を失敗にしない
+      }
+    }
   }
-  if (err instanceof GitCancelledError) {
-    return { kind: 'cancelled', message: '操作を中断しました。' };
-  }
-  if (err instanceof GitCommandError) {
-    // stdout も渡す（merge / pull の競合は stdout にしか出ない）
-    return mapGitOutput(err.stderr, err.stdout, err.exitCode);
-  }
-  if (err instanceof Error) {
-    return { kind: 'internal', message: '内部エラーが発生しました。', detail: err.message };
-  }
-  return { kind: 'internal', message: '内部エラーが発生しました。' };
 }

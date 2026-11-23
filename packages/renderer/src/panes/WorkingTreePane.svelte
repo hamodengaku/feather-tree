@@ -1,11 +1,14 @@
 <script lang="ts">
   import type { DiffSideDto, FileEntryDto } from '@feathertree/ipc';
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import VirtualFileList from '../components/VirtualFileList.svelte';
   import FileContextMenu from '../components/FileContextMenu.svelte';
-  import PaneSplitter from '../components/PaneSplitter.svelte';
+  import SplitPane from '../components/SplitPane.svelte';
+  import { layoutSize } from '../lib/paneSize.svelte.js';
   import StashSaveBox from '../components/StashSaveBox.svelte';
-  import { EMPTY_SELECTION, nextSelection, type SelectionState } from '../lib/selection.js';
+  import { nextSelection, type SelectionState } from '../lib/selection.js';
+
+  const repo = $derived(shell.repo);
 
   /**
    * このペインは**差分モードと Stash 保存モードで共用**する（決定 31）。
@@ -22,42 +25,30 @@
    * 上段（ステージ済み）を空にしてグレーにし、下段に 1 パス 1 行の一覧（`all`）を出す。
    * 選んだ行の差分も HEAD → 作業ツリーの 1 本（`combined`。#52）になる。
    */
-  const stashMode = $derived(app.viewMode === 'stash');
+  const stashMode = $derived(shell.viewMode === 'stash');
 
-  const stagedCount = $derived(app.summary?.counts.staged ?? 0);
+  const stagedCount = $derived(repo.tree.summary?.counts.staged ?? 0);
   /** 下段に出す一覧。Stash 保存モードでは 1 パス 1 行（'all'）。 */
-  const lower = $derived(stashMode ? app.all : app.changes);
+  const lower = $derived(stashMode ? repo.tree.all : repo.tree.changes);
   const lowerGroup = $derived(stashMode ? ('all' as const) : ('changes' as const));
   const lowerSide = $derived<DiffSideDto>(stashMode ? 'combined' : 'unstaged');
   const lowerTotal = $derived(lower.total);
-
-  let liveStagedHeight = $state<number | null>(null);
-  const stagedHeight = $derived(liveStagedHeight ?? app.settings?.stagedHeight ?? 180);
-
-  function commitStagedHeight(next: number): void {
-    liveStagedHeight = null;
-    void app.setStagedHeight(next);
-  }
 
   /** ドラッグの上限。変更側に最低 40px は残す。 */
   let groupsHeight = $state(0);
   const maxStagedHeight = $derived(Math.max(80, groupsHeight - 40));
 
-  let stagedSelection = $state<SelectionState>(EMPTY_SELECTION);
-  let lowerSelection = $state<SelectionState>(EMPTY_SELECTION);
-  let contextMenu = $state<{ x: number; y: number; side: DiffSideDto; entry: FileEntryDto } | null>(null);
+  /** 「ステージ済み」の高さ。最小は寸法の表（80）、最大は一覧全体の高さから決める。 */
+  const stagedSize = layoutSize(shell, 'stagedHeight', { max: () => maxStagedHeight });
+  const stagedHeight = $derived(stagedSize.value);
 
-  // 一覧の内容が変わったら、消えたパスを指している複数選択を残さないようにリセットする。
-  $effect(() => {
-    void app.staged.total;
-    stagedSelection = EMPTY_SELECTION;
-  });
-  $effect(() => {
-    // 下段の一覧そのものが入れ替わった（モードを切り替えた）ときも同じ
-    void lowerGroup;
-    void lower.total;
-    lowerSelection = EMPTY_SELECTION;
-  });
+  /*
+   * 複数選択は状態層（`WorktreeStore`）が持つ。モードを替えてこのペインが破棄されても、戻ったときに残る。
+   * 一覧の件数が変わった・下段の一覧が入れ替わったときに捨てるのも状態層の仕事。
+   */
+  const stagedSelection = $derived(repo.tree.multiSelection('staged'));
+  const lowerSelection = $derived(repo.tree.multiSelection(lowerSide));
+  let contextMenu = $state<{ x: number; y: number; side: DiffSideDto; entry: FileEntryDto } | null>(null);
 
   function handleSelect(entry: FileEntryDto, event: MouseEvent | KeyboardEvent, index: number, side: DiffSideDto): void {
     const click = {
@@ -67,11 +58,9 @@
       shiftKey: event.shiftKey,
     };
     const upper = side === 'staged';
-    const entries = upper ? app.staged.entries : lower.entries;
-    const next = nextSelection(upper ? stagedSelection : lowerSelection, click, entries);
-    if (upper) stagedSelection = next;
-    else lowerSelection = next;
-    if (!click.ctrlKey && !click.shiftKey) void app.select({ path: entry.path, side });
+    const entries = upper ? repo.tree.staged.entries : lower.entries;
+    repo.tree.setMultiSelection(side, nextSelection(upper ? stagedSelection : lowerSelection, click, entries));
+    if (!click.ctrlKey && !click.shiftKey) void repo.tree.select({ path: entry.path, side });
   }
 
   /**
@@ -87,8 +76,7 @@
     const current = upper ? stagedSelection : lowerSelection;
     if (!current.selected.has(entry.path)) {
       const replaced: SelectionState = { selected: new Set([entry.path]), anchorIndex: index };
-      if (upper) stagedSelection = replaced;
-      else lowerSelection = replaced;
+      repo.tree.setMultiSelection(side, replaced);
     }
     contextMenu = { x: event.clientX, y: event.clientY, side, entry };
   }
@@ -109,7 +97,7 @@
         </h2>
         {#if !stashMode}
           <div class="actions">
-            <button disabled={app.busy || stagedCount === 0} onclick={() => void app.unstage({ kind: 'filtered', filter: { group: 'staged' } })}>
+            <button disabled={shell.busy || stagedCount === 0} onclick={() => void repo.tree.unstage({ kind: 'filtered', filter: { group: 'staged' } })}>
               すべて戻す
             </button>
           </div>
@@ -120,26 +108,19 @@
       {:else}
         <VirtualFileList
           group="staged"
-          entries={app.staged.entries}
-          total={app.staged.total}
-          selectedPath={app.selected?.side === 'staged' ? app.selected.path : null}
+          entries={repo.tree.staged.entries}
+          total={repo.tree.staged.total}
+          selectedPath={repo.tree.selected?.side === 'staged' ? repo.tree.selected.path : null}
           multiSelectedPaths={stagedSelection.selected}
           onselect={(entry, event, index) => handleSelect(entry, event, index, 'staged')}
-          ondblclick={(entry) => void app.toggleStage({ path: entry.path, side: 'staged' })}
+          ondblclick={(entry) => void repo.tree.toggleStage({ path: entry.path, side: 'staged' })}
           oncontextmenu={(entry, event, index) => handleContextMenu(entry, event, index, 'staged')}
-          onneedpage={(offset) => void app.loadMore('staged', offset)}
+          onneedpage={(offset) => void repo.tree.loadMore('staged', offset)}
         />
       {/if}
     </section>
 
-    <PaneSplitter
-      axis="y"
-      value={stagedHeight}
-      min={80}
-      max={maxStagedHeight}
-      onchange={(h) => (liveStagedHeight = h)}
-      oncommit={commitStagedHeight}
-    />
+    <SplitPane size={stagedSize} />
 
     <section class="group">
       <header>
@@ -159,23 +140,23 @@
         {#if !stashMode}
           <div class="actions">
             <button
-              disabled={app.busy || lowerTotal === 0}
-              onclick={() => void app.stage({ kind: 'filtered', filter: { group: 'changes' } })}
+              disabled={shell.busy || lowerTotal === 0}
+              onclick={() => void repo.tree.stage({ kind: 'filtered', filter: { group: 'changes' } })}
             >
               すべてステージ
             </button>
             <button
               class="danger"
-              disabled={app.busy || lowerTotal === 0}
+              disabled={shell.busy || lowerTotal === 0}
               title="作業ツリーの変更だけを捨てます。ステージ済みの内容は残ります。"
-              onclick={() => void app.discard({ kind: 'filtered', filter: { group: 'unstaged' } })}
+              onclick={() => void repo.tree.discard({ kind: 'filtered', filter: { group: 'unstaged' } })}
             >
               未ステージの変更をすべて破棄
             </button>
             <button
               class="danger"
-              disabled={app.busy || (app.summary?.counts.untracked ?? 0) === 0}
-              onclick={() => void app.deleteUntracked({ kind: 'filtered', filter: { group: 'untracked' } })}
+              disabled={shell.busy || (repo.tree.summary?.counts.untracked ?? 0) === 0}
+              onclick={() => void repo.tree.deleteUntracked({ kind: 'filtered', filter: { group: 'untracked' } })}
             >
               未追跡をすべて削除
             </button>
@@ -188,12 +169,12 @@
           group={lowerGroup}
           entries={lower.entries}
           total={lower.total}
-          selectedPath={app.selected?.side === lowerSide ? app.selected.path : null}
+          selectedPath={repo.tree.selected?.side === lowerSide ? repo.tree.selected.path : null}
           multiSelectedPaths={lowerSelection.selected}
           onselect={(entry, event, index) => handleSelect(entry, event, index, lowerSide)}
-          ondblclick={(entry) => void app.toggleStage({ path: entry.path, side: lowerSide })}
+          ondblclick={(entry) => void repo.tree.toggleStage({ path: entry.path, side: lowerSide })}
           oncontextmenu={(entry, event, index) => handleContextMenu(entry, event, index, lowerSide)}
-          onneedpage={(offset) => void app.loadMore(lowerGroup, offset)}
+          onneedpage={(offset) => void repo.tree.loadMore(lowerGroup, offset)}
         />
       {/key}
     </section>
@@ -204,7 +185,7 @@
   {:else}
     <section class="commit">
       <textarea
-        bind:value={app.commitMessage}
+        bind:value={repo.tree.commitMessage}
         placeholder="コミットメッセージ"
         rows="4"
         spellcheck="false"
@@ -218,26 +199,26 @@
         <label title="直前のコミットを作り直します。メッセージを変えられ、いまステージ済みの変更も直前のコミットに含まれます。">
           <input
             type="checkbox"
-            checked={app.amend}
-            disabled={!app.canAmend}
-            onchange={(e) => void app.setAmend(e.currentTarget.checked)}
+            checked={repo.tree.amend}
+            disabled={!repo.tree.canAmend}
+            onchange={(e) => void repo.tree.setAmend(e.currentTarget.checked)}
           />
           直前のコミットをやり直す
         </label>
         <div class="commit-buttons">
-          <!-- 保存しない（起動し直すとオフ）。理由は appState.pushWithCommit -->
+          <!-- 保存しない（起動し直すとオフ）。理由は AppShell.pushWithCommit（state/shell.svelte.ts） -->
           <label
-            title={app.amend
+            title={repo.tree.amend
               ? 'やり直し（amend）とは組み合わせられません'
-              : app.canPushWithCommit
+              : repo.tree.canPushWithCommit
                 ? 'コミットの後、続けて上流へプッシュします'
                 : 'ブランチ上にいて、リモートがあるときだけ選べます'}
           >
-            <input type="checkbox" bind:checked={app.pushWithCommit} disabled={!app.canPushWithCommit} />
+            <input type="checkbox" bind:checked={shell.pushWithCommit} disabled={!repo.tree.canPushWithCommit} />
             同時にプッシュ
           </label>
-          <button disabled={!app.canCommit} onclick={() => void app.submitCommit()}>
-            {app.commitPushes ? 'コミット&プッシュ' : 'コミット'}
+          <button disabled={!repo.tree.canCommit} onclick={() => void repo.tree.submitCommit()}>
+            {repo.tree.commitPushes ? 'コミット&プッシュ' : 'コミット'}
           </button>
         </div>
       </div>
@@ -259,37 +240,37 @@
         ? [
             {
               label: 'アンステージ',
-              onclick: () => void app.unstage({ kind: 'paths', paths: [...stagedSelection.selected] }),
+              onclick: () => void repo.tree.unstage({ kind: 'paths', paths: [...stagedSelection.selected] }),
             },
           ]
         : [
             {
               label: 'ステージ',
-              onclick: () => void app.stage({ kind: 'paths', paths: [...lowerSelection.selected] }),
+              onclick: () => void repo.tree.stage({ kind: 'paths', paths: [...lowerSelection.selected] }),
             },
             {
               label: '未ステージの変更を破棄',
               danger: true,
-              onclick: () => void app.discard({ kind: 'paths', paths: [...lowerSelection.selected] }),
+              onclick: () => void repo.tree.discard({ kind: 'paths', paths: [...lowerSelection.selected] }),
             },
           ]),
       // 開く系は選択ではなく、右クリックした 1 件が対象
       {
         label: 'ファイルを開く',
         disabled: !existsOnDisk(menu.entry),
-        onclick: () => void app.openFile(menu.entry.path),
+        onclick: () => void repo.tree.openFile(menu.entry.path),
       },
       {
         label: 'フォルダを開く',
-        onclick: () => void app.showInFolder(menu.entry.path),
+        onclick: () => void repo.tree.showInFolder(menu.entry.path),
       },
       {
         label: 'ファイル名をコピー',
-        onclick: () => void app.copyPath(menu.entry.path, 'name'),
+        onclick: () => void repo.tree.copyPath(menu.entry.path, 'name'),
       },
       {
         label: 'フルパスをコピー',
-        onclick: () => void app.copyPath(menu.entry.path, 'full'),
+        onclick: () => void repo.tree.copyPath(menu.entry.path, 'full'),
       },
     ]}
   />

@@ -12,6 +12,6 @@
     "@feathertree/git": "*",
     "@feathertree/unity": "*",
     "@feathertree/excel": "*",
-    "@feathertree/conflict-plan": "*"
+    "@feathertree/domain": "*"
   }
 }

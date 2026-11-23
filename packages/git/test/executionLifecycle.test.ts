@@ -8,7 +8,7 @@ import {
   runGitText,
   runningGitCount,
 } from '../src/index.js';
-import { createFixture, GIT_PATH, type Fixture } from './fixture.js';
+import { createRepo, GIT_PATH, type TestRepo } from '@feathertree/testkit';
 
 /**
  * 子プロセスの終了検知・タイムアウト・レジストリの検証。
@@ -78,10 +78,10 @@ function killQuietly(pid: number): void {
 }
 
 describe('子プロセスの終了検知と後始末', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {

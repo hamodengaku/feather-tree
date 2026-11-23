@@ -130,6 +130,19 @@ export interface FileDiff {
    * 未追跡ファイルの合成 diff は空配列になり、これが「パッチ生成不可」の判定を兼ねる。
    */
   readonly preamble: readonly string[];
+  /**
+   * 同じ diff を、git の出力の**バイト列のまま**読んだもの（1 バイト = 1 文字の latin1 で読む）。
+   * `getFileDiff` に `bytewise` を頼んだときだけ付く（hunk の適用の直前の取り直し）。
+   *
+   * 画面用の本文は UTF-8 として読むので、Shift_JIS などのファイルでは読めない並びが置換文字（U+FFFD）になる。
+   * それをそのままパッチに書くと、**index に置換文字が入る**（文脈が ASCII だけなら git apply は通ってしまう）。
+   * パッチはこちらから組み、同じ latin1 で書き出してバイトを保つ（docs/08-refactor-plan.md 4.7）。
+   * 行の区切りと +/-/空白の印は ASCII なので、hunk と行の並びは画面用と 1 対 1 に対応する。
+   */
+  readonly bytewise?: {
+    readonly preamble: readonly string[];
+    readonly hunks: readonly DiffHunk[];
+  };
 }
 
 /* ------------------------------------------------ コンフリクト（マーカーの表示と採用） */

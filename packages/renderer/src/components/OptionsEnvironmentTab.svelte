@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import { THEME_OPTIONS } from '../lib/theme.js';
-  import type { SettingsDto } from '@feathertree/ipc';
+  import type { PreferencesDto } from '@feathertree/ipc';
 
   /** ウィンドウ復帰時の更新（決定 14 の唯一の自動入口）。勝手に動く → 訊いてくる → 何もしない。 */
-  const REFOCUS_OPTIONS: readonly { value: SettingsDto['refocusUpdateMode']; label: string }[] = [
+  const REFOCUS_OPTIONS: readonly { value: PreferencesDto['refocusUpdateMode']; label: string }[] = [
     { value: 'auto', label: '自動更新' },
     { value: 'modal', label: '確認する' },
     { value: 'none', label: '更新しない' },
@@ -26,8 +26,8 @@
         <input
           type="radio"
           name="options-theme"
-          checked={app.settings?.theme === option.value}
-          onchange={() => void app.setTheme(option.value)}
+          checked={shell.preferences?.theme === option.value}
+          onchange={() => void shell.setTheme(option.value)}
         />
         <span>{option.label}</span>
       </label>
@@ -42,8 +42,8 @@
       <input
         type="radio"
         name="options-refocus"
-        checked={app.settings?.refocusUpdateMode === option.value}
-        onchange={() => void app.setRefocusUpdateMode(option.value)}
+        checked={shell.preferences?.refocusUpdateMode === option.value}
+        onchange={() => void shell.setRefocusUpdateMode(option.value)}
       />
       <span>{option.label}</span>
     </label>
@@ -57,8 +57,8 @@
 <label class="check">
   <input
     type="checkbox"
-    checked={app.settings?.tabShowCurrentInfo ?? true}
-    onchange={(e) => void app.setTabShowCurrentInfo(e.currentTarget.checked)}
+    checked={shell.preferences?.tabShowCurrentInfo ?? true}
+    onchange={(e) => void shell.setTabShowCurrentInfo(e.currentTarget.checked)}
   />
   <span>レポジトリタブに現在情報を記載</span>
 </label>
@@ -67,8 +67,8 @@
 <label class="check">
   <input
     type="checkbox"
-    checked={app.settings?.confirmCommitAndPush ?? true}
-    onchange={(e) => void app.setConfirmCommitAndPush(e.currentTarget.checked)}
+    checked={shell.preferences?.confirmCommitAndPush ?? true}
+    onchange={(e) => void shell.setConfirmCommitAndPush(e.currentTarget.checked)}
   />
   <span>コミット&プッシュの前に確認する</span>
 </label>

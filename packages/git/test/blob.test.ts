@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readBlobText } from '../src/index.js';
-import { createFixture, type Fixture } from './fixture.js';
+import { createRepo, type TestRepo } from '@feathertree/testkit';
 
 /*
  * 対応表 #48（`show <rev>:<path>`、決定 32）の統合テスト。実 git を使う。
@@ -14,10 +14,10 @@ const LF = String.fromCharCode(10);
 const CRLF = String.fromCharCode(13) + LF;
 
 describe('blob の全文取得（対応表 #48）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -99,10 +99,10 @@ describe('blob の全文取得（対応表 #48）', () => {
 });
 
 describe('blob の全文取得の index の段（対応表 #48 の :<n>:、Unity の未マージ表示）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {

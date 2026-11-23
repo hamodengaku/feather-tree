@@ -109,7 +109,8 @@ describe('cloneHints', () => {
 
 describe('単独のヒント', () => {
   it('git 未導入・LFS 未導入・中止', () => {
-    expect(gitNotFoundHint().body).toContain('Git for Windows');
+    expect(gitNotFoundHint('win32').body).toContain('Git for Windows');
+    expect(gitNotFoundHint('darwin').body).not.toContain('Windows');
     expect(lfsMissingHint().commands).toContain('git lfs pull');
     expect(cancelledHint('D:\\work\\game', false).body).toContain('D:\\work\\game');
     expect(cancelledHint('D:\\work\\game', true).body).toContain('タブを開きました');

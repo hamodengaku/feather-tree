@@ -1,8 +1,8 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { getStatus } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { getStatus, stagePaths } from '../src/index.js';
+import { commitAll, createRepo, type TestRepo } from '@feathertree/testkit';
 
 /**
  * Phase 1 DoD の必須項目: 合成 1 万ファイルでのパース時間を計測し、数値を出力に残す。
@@ -19,10 +19,10 @@ const DIR_COUNT = Math.max(10, Math.floor(FILE_COUNT / 100));
 // 前準備（git add + commit）がこの環境では 2,000 件で 200 秒以上かかるため、
 // 通常の npm test では走らせない。npm run test:perf で明示的に実行する。
 describe.runIf(process.env['FT_PERF_FILES'] !== undefined)('巨大リポジトリでの status', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -71,7 +71,7 @@ describe.runIf(process.env['FT_PERF_FILES'] !== undefined)('巨大リポジト�
     expect(dirty.entries.every((e) => e.kind === 'ordinary')).toBe(true);
 
     // 全ファイルが未追跡の状態（最悪ケース）
-    const untrackedFx = await createFixture();
+    const untrackedFx = await createRepo();
     try {
       const bulk: Promise<void>[] = [];
       for (let d = 0; d < DIR_COUNT; d += 1) {
@@ -107,4 +107,32 @@ describe.runIf(process.env['FT_PERF_FILES'] !== undefined)('巨大リポジト�
       await untrackedFx.cleanup();
     }
   }, 900_000);
+});
+
+// 1,500 ファイルの前準備がこの環境では重く、並列負荷で 30 秒の打ち切りに掛かることがあったため、
+// staging.test.ts から移した。上と同じく npm run test:perf で明示的に実行する。
+describe.runIf(process.env['FT_PERF_FILES'] !== undefined)('大量のパスのステージ', () => {
+  let fx: TestRepo;
+
+  beforeEach(async () => {
+    fx = await createRepo();
+  });
+
+  afterEach(async () => {
+    await fx.cleanup();
+  });
+
+  it('大量のパスでもコマンドライン長制限に当たらない（--pathspec-from-file）', async () => {
+    const paths: string[] = [];
+    for (let i = 0; i < 1500; i += 1) {
+      const p = `deep/directory/structure/that/makes/paths/long/file_${String(i).padStart(5, '0')}.txt`;
+      await fx.write(p, 'x');
+      paths.push(p);
+    }
+
+    await stagePaths(fx.ctx, paths);
+
+    const s = await getStatus(fx.ctx);
+    expect(s.counts.staged).toBe(1500);
+  });
 });

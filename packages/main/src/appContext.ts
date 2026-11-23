@@ -11,6 +11,7 @@ import {
   type CommandStart,
   type GitLocation,
   type GitVersionCheck,
+  type SessionChange,
 } from '@feathertree/core';
 import { ensureDir, resolveTempDir, resolveUserDataDir, type AppPathOptions } from '@feathertree/base-electron';
 
@@ -71,6 +72,8 @@ export class AppContext {
    */
   onCommandStart: ((event: CommandStart) => void) | null = null;
   onCommandEnd: ((opId: string) => void) | null = null;
+  /** セッションの断面の世代が進んだことの通知先（docs/08-refactor-plan.md 4.4）。差し込み方は上と同じ。 */
+  onSessionChange: ((sessionId: string, change: SessionChange) => void) | null = null;
 
   #sessions: SessionManager | null = null;
   #git: GitLocation | null = null;
@@ -82,7 +85,11 @@ export class AppContext {
     this.userDataDir = ensureDir(resolveUserDataDir(APP_PATHS));
     this.tempDir = ensureDir(resolveTempDir(APP_PATHS));
     // 設定の保存先は main が決める（core は electron を知らない）
-    this.settings = new AppSettingsStore(join(this.userDataDir, 'settings.json'));
+    this.settings = new AppSettingsStore({
+      settings: join(this.userDataDir, 'settings.json'),
+      // レイアウトは renderer のもの。好みとは別のファイルに置く（docs/08-refactor-plan.md 4.9）
+      layout: join(this.userDataDir, 'layout.json'),
+    });
   }
 
   get git(): GitLocation | null {
@@ -102,7 +109,7 @@ export class AppContext {
   }
 
   /**
-   * settings.json を読むだけ。**initialize() より先に呼ぶ。**
+   * settings.json と layout.json を読むだけ（旧い形式なら、ここで新しい形式へ移す）。**initialize() より先に呼ぶ。**
    *
    * 分けてあるのはスプラッシュ（決定 28）のため。スプラッシュの背景色と文字色は
    * テーマに合わせたいので設定が必要だが、git の探索（reg を spawn することもある）や
@@ -117,7 +124,7 @@ export class AppContext {
    * 設定は `loadSettings()` が済ませてある前提。
    */
   async initialize(): Promise<void> {
-    const configured = this.settings.current.gitPath;
+    const configured = this.settings.current.preferences.gitPath;
     this.#git = await locateGit({
       env: process.env,
       ...(configured === null ? {} : { configuredPath: configured }),
@@ -161,7 +168,7 @@ export class AppContext {
    * 投げると index.ts の起動処理ごと落ちる（＝アプリが無言で消える）。
    */
   async restoreSessions(): Promise<void> {
-    const roots = this.settings.current.openRepositories;
+    const roots = this.settings.current.workspace.openRepositories;
     if (roots.length === 0) return;
     const sessions = this.sessions();
     if (sessions === null) return;
@@ -185,6 +192,7 @@ export class AppContext {
         // 生成時点では通知先が未設定でも、呼ばれる時には入っている（毎回読み直す）
         onCommandStart: (event) => this.onCommandStart?.(event),
         onCommandEnd: (opId) => this.onCommandEnd?.(opId),
+        onSessionChange: (sessionId, change) => this.onSessionChange?.(sessionId, change),
       });
     }
     return this.#sessions;
@@ -193,7 +201,7 @@ export class AppContext {
   /** git.exe のパス設定が変わったらセッション管理を作り直す。 */
   async reloadGit(): Promise<void> {
     this.#sessions = null;
-    const configured = this.settings.current.gitPath;
+    const configured = this.settings.current.preferences.gitPath;
     this.#git = await locateGit({
       env: process.env,
       ...(configured === null ? {} : { configuredPath: configured }),

@@ -1,7 +1,11 @@
 <script lang="ts">
+  /*
+   * ブランチの一覧。仮想化の骨格は VirtualList が持ち、ここは横スクロールの幅だけを決める。
+   */
   import type { Snippet } from 'svelte';
-  import { computeWindow, createTextMeasurer } from '@feathertree/base-ui';
+  import { createTextMeasurer } from '@feathertree/base-ui';
   import type { BranchTreeRow } from '../lib/branchTree.js';
+  import VirtualList from './VirtualList.svelte';
 
   interface Props {
     rows: readonly BranchTreeRow[];
@@ -9,10 +13,9 @@
     row: Snippet<[BranchTreeRow]>;
   }
 
-  const { rows, row }: Props = $props();
+  // 中の snippet（VirtualList に渡す row）と名前がぶつかるので、受け取った描画は別名にする
+  const { rows, row: rowSnippet }: Props = $props();
 
-  /** --app-metric-row-height と揃える。VirtualFileList と同じ値。 */
-  const ROW_HEIGHT = 22;
   /** 三角/●(12px) + gap(5px) + 左右パディング(8+8px) の見込み。フォント差に少し余裕を持たせる。 */
   const ROW_CHROME = 38;
   /** 階層 1 段あたりの字下げ。BranchPane の indent() と揃える。 */
@@ -20,12 +23,8 @@
   /** ahead / behind / gone バッジ 1 個分の見込み幅。 */
   const BADGE_WIDTH = 36;
 
-  let scrollTop = $state(0);
-  let viewportHeight = $state(0);
   let viewportEl = $state<HTMLDivElement | null>(null);
   let contentWidth = $state(0);
-
-  const view = $derived(computeWindow(rows.length, scrollTop, viewportHeight, { rowHeight: ROW_HEIGHT }));
 
   /** ラベルの実測幅。展開・折りたたみのたびに測り直すので、同じ文字列は使い回す。 */
   const measurer = createTextMeasurer();
@@ -56,58 +55,13 @@
     }
     contentWidth = Math.ceil(max);
   });
-
-  const visible = $derived(
-    Array.from({ length: Math.max(0, view.endIndex - view.startIndex) }, (_, i) => ({
-      index: view.startIndex + i,
-      row: rows[view.startIndex + i],
-    })),
-  );
-
-  function handleScroll(event: Event): void {
-    const target = event.currentTarget as HTMLElement;
-    scrollTop = target.scrollTop;
-    viewportHeight = target.clientHeight;
-  }
 </script>
 
-<div
-  class="viewport"
-  onscroll={handleScroll}
-  bind:clientHeight={viewportHeight}
-  bind:this={viewportEl}
->
-  <div class="spacer" style:height={view.totalHeight + 'px'} style:width={contentWidth + 'px'}>
-    <ul class="rows" style:transform={'translateY(' + view.paddingTop + 'px)'}>
-      {#each visible as item (item.index)}
-        {#if item.row !== undefined}
-          {@render row(item.row)}
-        {/if}
-      {/each}
-    </ul>
-  </div>
-</div>
-
-<style>
-  .viewport {
-    flex: 1 1 auto;
-    /* 縦だけでなく横にもスクロールさせる（ブランチ名を省略記号で切らない）。 */
-    overflow: auto;
-    min-height: 0;
-    min-width: 0;
-  }
-
-  .spacer {
-    position: relative;
-    min-width: 100%;
-  }
-
-  .rows {
-    position: absolute;
-    inset: 0 0 auto 0;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    will-change: transform;
-  }
-</style>
+<VirtualList count={rows.length} tag="ul" {contentWidth} bind:viewport={viewportEl}>
+  {#snippet row(index: number)}
+    {@const item = rows[index]}
+    {#if item !== undefined}
+      {@render rowSnippet(item)}
+    {/if}
+  {/snippet}
+</VirtualList>

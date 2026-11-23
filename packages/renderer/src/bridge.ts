@@ -1,16 +1,17 @@
 import { createBridgeProxy } from '@feathertree/base-ui';
-import type { FeatherTreeBridge } from '@feathertree/ipc';
+import type { Bridge } from '@feathertree/ipc';
 
 declare global {
   interface Window {
-    readonly ft: FeatherTreeBridge;
+    readonly ft: Bridge;
   }
 }
 
 /**
- * preload が公開した API。renderer から外界への唯一の出口。
+ * preload が公開した橋。renderer から外界への唯一の出口。契約（`@feathertree/ipc` の `contract`）から
+ * 組まれていて、呼び出しは `api.<機能>.<名前>({ ... })` の形になる。
  *
  * 遅延解決なので読み込み時点では window を参照しない
- * （AppState に偽のブリッジを注入してテストできる）。
+ * （状態の層に偽の橋を注入してテストできる）。
  */
-export const ft: FeatherTreeBridge = createBridgeProxy<FeatherTreeBridge>('ft');
+export const api: Bridge = createBridgeProxy<Bridge>('ft');

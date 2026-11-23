@@ -1,9 +1,8 @@
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCancelledError, GitCommandError } from '../execution/errors.js';
-import { DIFF_EXTRA, READ_PREFIX } from '../execution/gitEnvironment.js';
-import { DIFF_TIMEOUT_MS, runGitText } from '../execution/spawnGit.js';
+import { commandError } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
+import { runGitStream } from '../execution/spawnGit.js';
+import { DIFF_EXTRA } from '../execution/gitEnvironment.js';
+import { readWorktreeFile } from '../execution/worktreeFile.js';
 import { buildAddedFileDiff, looksBinary, parseUnifiedDiff } from '../parsing/diff.js';
 import type { FileDiff } from '../model/types.js';
 import type { GitContext } from './context.js';
@@ -11,6 +10,11 @@ import type { GitContext } from './context.js';
 export interface DiffOptions {
   readonly contextLines?: number;
   readonly maxLines?: number;
+  /**
+   * パッチを組むために、出力のバイト列のままの写し（`FileDiff.bytewise`）も付ける。
+   * hunk の適用（#33 / #34）の直前の取り直しだけが使う（表示では付けない。同じ diff を 2 回解くため）。
+   */
+  readonly bytewise?: boolean;
 }
 
 /**
@@ -24,6 +28,35 @@ export interface DiffOptions {
 export type DiffSide = 'unstaged' | 'staged' | 'combined';
 
 /**
+ * 1 ファイル分の diff なので本来は一瞬。LFS の smudge フィルタが絡むと
+ * 孫プロセス待ちで返らなくなることがあるため上限を置く（区分 `diff`）。
+ */
+const DIFF = gitCommand({
+  rows: [
+    { id: 18, title: '未ステージ diff', command: '`diff --unified=3 -- <path>`' },
+    { id: 19, title: 'ステージ済み diff', command: '`diff --cached --unified=3 -- <path>`' },
+    {
+      id: 52,
+      title: 'HEAD ↔ 作業ツリーの diff（Stash 保存モードのプレビュー。決定 31）',
+      command: '`diff --unified=<n> HEAD -- <path>`',
+    },
+  ],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (path: string, side: DiffSide, contextLines: number) => [
+    'diff',
+    ...DIFF_EXTRA,
+    `--unified=${contextLines}`,
+    // `HEAD` は rev として 1 引数で渡す。コミットが 1 つも無いリポジトリでは git が失敗する
+    ...(side === 'staged' ? ['--cached'] : side === 'combined' ? ['HEAD'] : []),
+    '--',
+    path,
+  ],
+  label: (path: string) => ['diff', path],
+});
+
+/**
  * 対応表 #18 / #19 / #52: 1 ファイルの diff。
  *
  * 一覧表示のために全ファイルの diff を取ることは絶対にしない。
@@ -35,58 +68,45 @@ export async function getFileDiff(
   side: DiffSide,
   options: DiffOptions = {},
 ): Promise<FileDiff | null> {
-  const args = [
-    ...READ_PREFIX,
-    'diff',
-    ...DIFF_EXTRA,
-    `--unified=${options.contextLines ?? 3}`,
-  ];
-  if (side === 'staged') args.push('--cached');
-  // `HEAD` は rev として 1 引数で渡す。コミットが 1 つも無いリポジトリでは git が失敗する
-  else if (side === 'combined') args.push('HEAD');
-  args.push('--', path);
-
-  const { exit, stdout } = await runGitText(
-    // 1 ファイル分の diff なので本来は一瞬。LFS の smudge フィルタが絡むと
-    // 孫プロセス待ちで返らなくなることがあるため上限を置く。
-    commandFor(ctx, args, { timeoutMs: DIFF_TIMEOUT_MS }),
+  const cmd = DIFF.invoke(ctx, [path, side, options.contextLines ?? 3]);
+  const chunks: Buffer[] = [];
+  const { exit, result } = await runGitStream(
+    cmd,
+    { push: (chunk: Buffer) => chunks.push(chunk), finish: () => Buffer.concat(chunks) },
     ctx.signal,
   );
-  if (exit.code !== 0) throw new GitCommandError(['diff'], exit.code, exit.stderr);
-
-  const files = parseUnifiedDiff(stdout, options.maxLines === undefined ? {} : { maxLines: options.maxLines });
-  return files[0] ?? null;
+  if (exit.code !== 0) throw commandError(cmd, exit);
+  const parseOptions = options.maxLines === undefined ? {} : { maxLines: options.maxLines };
+  const file = parseUnifiedDiff(result.toString('utf8'), parseOptions)[0] ?? null;
+  if (file === null || options.bytewise !== true) return file;
+  // 同じ出力をバイトのまま読む（latin1 は 1 バイト = 1 文字なので、書き出すときに元のバイトへ戻る）
+  const raw = parseUnifiedDiff(result.toString('latin1'), parseOptions)[0];
+  if (raw === undefined) return file;
+  return { ...file, bytewise: { preamble: raw.preamble, hunks: raw.hunks } };
 }
 
 /**
- * 未追跡ファイルの表示内容。
+ * 未追跡ファイルの表示内容（**git は 0 プロセス**）。
  *
  * 未追跡ファイルには diff が存在しない。`git diff --no-index` は呼ばない
  * （プロセスが増え、挙動も不安定）。ファイルを直接読んで全行追加として扱う。
+ * 中止・読みの作法は execution/worktreeFile.ts に寄せてある。
  *
- * **ここには timeoutMs が無い。** git を起動しないので spawnGit のタイマーが存在しない。
- * 代わりに readFile へ AbortSignal を渡し、他の操作と同じように利用者のキャンセルで
- * 抜けられるようにしている（切断されたネットワークドライブ上のファイルで固まらないため）。
- * 中断時の例外は git 層の他の API と揃えて GitCancelledError に寄せる。
+ * 無い（一覧が古い）ときは読みの失敗をそのまま投げる。
  */
 export async function getUntrackedFileDiff(
   ctx: GitContext,
   path: string,
   options: DiffOptions = {},
 ): Promise<FileDiff> {
-  const absolute = join(ctx.cwd, path);
-  let buf: Buffer;
-  try {
-    buf = await readFile(absolute, ctx.signal === undefined ? {} : { signal: ctx.signal });
-  } catch (err) {
-    if (ctx.signal?.aborted === true) throw new GitCancelledError();
-    // 中に .git を持つ未追跡ディレクトリ（入れ子のリポジトリ）は --untracked-files=all でも
-    // `dir/` の 1 件で来る。読める中身が無いので「差分なし」にする
-    if ((err as { code?: unknown } | null)?.code === 'EISDIR') {
-      return { path, oldPath: null, binary: false, hunks: [], truncated: false, preamble: [] };
-    }
-    throw err;
+  const read = await readWorktreeFile(ctx, path);
+  if (read.kind === 'missing') throw read.cause;
+  // 中に .git を持つ未追跡ディレクトリ（入れ子のリポジトリ）は --untracked-files=all でも
+  // `dir/` の 1 件で来る。読める中身が無いので「差分なし」にする
+  if (read.kind !== 'ok') {
+    return { path, oldPath: null, binary: false, hunks: [], truncated: false, preamble: [] };
   }
+  const buf = read.bytes;
 
   if (looksBinary(buf)) {
     return { path, oldPath: null, binary: true, hunks: [], truncated: false, preamble: [] };

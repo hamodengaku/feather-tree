@@ -1,0 +1,12 @@
+{
+  "name": "@feathertree/domain",
+  "version": "0.0.0",
+  "private": true,
+  "description": "FeatherTree の規則の純関数。core と renderer の両方から使う（依存なし・Node も DOM も使わない）",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

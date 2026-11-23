@@ -42,5 +42,23 @@ export function buildGitEnv(
     GIT_TERMINAL_PROMPT: '0',
     // 進捗表示を必ず有効にする（stderr へ出る）
     GIT_FLUSH: '1',
+    ...MESSAGE_LOCALE,
   };
 }
+
+/**
+ * git の**メッセージの言語だけ**を英語に固定する（決定 6 の 2026-11-22 追記・決定 35 の ⑤）。
+ *
+ * このアプリは、失敗の分類・クローンの進捗・「未マージ」「その版に無い」の判定を、git の出力の
+ * 英語の定型文で行っている。翻訳の入った git（macOS の Homebrew 版など）を日本語の環境で動かすと、
+ * 文面が変わって判定が黙って外れる。
+ *
+ * - `LC_MESSAGES=C` … メッセージの区分だけを C にする。**文字の区分（LC_CTYPE）には触れない**ので、
+ *   git が起動するフックやフィルタ（git-lfs など）が見る文字コードは利用者の環境のまま
+ * - `LANGUAGE=en`   … 利用者の環境に `LC_ALL` があると `LC_MESSAGES` は負ける。gettext は `LANGUAGE` を
+ *   `LC_ALL` より先に見るので、そちらでも英語（＝翻訳前の原文）になるようにする
+ *
+ * `LC_ALL=C` にしないのは、文字の区分まで C になり、フックの中で動くツールが UTF-8 を読めなくなりうるため。
+ * 「素の git と 1:1」（決定 6）からの逸脱は、フックに渡るメッセージの言語が英語になることだけに留める。
+ */
+const MESSAGE_LOCALE = { LC_MESSAGES: 'C', LANGUAGE: 'en' } as const;

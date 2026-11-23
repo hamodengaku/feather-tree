@@ -12,7 +12,7 @@
  * ずらした結果がシートの外に出た参照は `#REF!` にする（Excel と同じ）。
  */
 
-import { MAX_COLS, MAX_ROWS } from '../sheet/ref.js';
+import { columnName, MAX_COLS, MAX_ROWS } from '../sheet/ref.js';
 
 export function isLetter(c: number): boolean {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
@@ -69,15 +69,9 @@ export function readRow(s: string, at: number): Part | null {
   return { end: i, absolute, value: row - 1 };
 }
 
+/** 列の英字（`$` つき）。英字と番号の変換は sheet/ref.ts の 1 か所（書き換えの参照の付け替えも同じものを使う）。 */
 export function colText(col: number, absolute: boolean): string {
-  let n = col + 1;
-  let out = '';
-  while (n > 0) {
-    const r = (n - 1) % 26;
-    out = String.fromCharCode(65 + r) + out;
-    n = Math.floor((n - 1) / 26);
-  }
-  return (absolute ? '$' : '') + out;
+  return (absolute ? '$' : '') + columnName(col);
 }
 
 export function rowText(row: number, absolute: boolean): string {

@@ -2,61 +2,58 @@
   /*
    * コミットログモードの上半分（決定 27）。グラフ付きのコミットリスト。
    *
-   * 履歴は**このペインが見えているときにだけ**取る。差分モードでいる限り #20 は走らない
-   * （見えていないもののために git を起動しない）。
+   * 履歴は**コミットログモードが見えているときにだけ**取る。差分モードでいる限り #20 は走らない
+   * （見えていないもののために git を起動しない）。取りに行くのは状態層（state/log.svelte.ts の `LogStore`）で、
+   * モードに入った瞬間・タブを切り替えた瞬間に、まだ取っていなければ取る。
+   * 取得済みならキャッシュを見せるだけで IPC は呼ばない（タブ切替の規約）。
    */
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import VirtualCommitList from '../components/VirtualCommitList.svelte';
 
-  // モードに入った瞬間・タブを切り替えた瞬間に、まだ取っていなければ取る。
-  // 取得済みならキャッシュを見せるだけで IPC は呼ばない（タブ切替の規約）。
-  $effect(() => {
-    void app.activeId;
-    void app.ensureLog();
-  });
+  const repo = $derived(shell.repo);
 </script>
 
 <div class="pane commit-log-pane">
   <header>
     <h2>コミットログ</h2>
     <span class="meta">
-      {#if app.commits.length > 0}
-        {app.commits.length} 件{app.logComplete ? '（すべて）' : ''}
+      {#if repo.log.commits.length > 0}
+        {repo.log.commits.length} 件{repo.log.complete ? '（すべて）' : ''}
       {/if}
     </span>
     <!-- 範囲は #20 の --all / HEAD。設定はアプリ全体で 1 つ（切り替えると取り直す） -->
     <label class="scope" title="オンにすると、今いるブランチから辿れるコミットだけを表示します（git log HEAD）">
       <input
         type="checkbox"
-        checked={app.settings?.logCurrentBranchOnly ?? false}
-        disabled={app.logLoading}
-        onchange={(e) => void app.setLogCurrentBranchOnly(e.currentTarget.checked)}
+        checked={shell.preferences?.logCurrentBranchOnly ?? false}
+        disabled={repo.log.loading}
+        onchange={(e) => void shell.setLogCurrentBranchOnly(e.currentTarget.checked)}
       />
       現在のブランチ履歴のみを表示
     </label>
     <button
       class="reload"
-      disabled={app.busy || app.logLoading || app.activeId === null}
+      disabled={shell.busy || repo.log.loading || shell.activeId === null}
       title="履歴だけを取り直す（git log）"
-      onclick={() => void app.loadLog()}
+      onclick={() => void repo.log.reload()}
     >
       再読み込み
     </button>
   </header>
 
-  {#if app.activeId === null}
+  {#if shell.activeId === null}
     <p class="empty">リポジトリを開くと履歴を表示します。</p>
-  {:else if app.commits.length === 0}
-    <p class="empty">{app.logLoading ? '読み込み中…' : 'コミットがありません。'}</p>
+  {:else if repo.log.commits.length === 0}
+    <p class="empty">{repo.log.loading ? '読み込み中…' : 'コミットがありません。'}</p>
   {:else}
     <VirtualCommitList
-      commits={app.commits}
-      branches={app.branches}
-      selectedOid={app.selectedCommit}
-      complete={app.logComplete}
-      loading={app.logLoading}
-      onselect={(oid) => void app.selectCommit(oid)}
-      onneedmore={() => void app.loadMoreLog()}
+      commits={repo.log.commits}
+      branches={repo.refs.branches}
+      selectedOid={repo.log.selectedCommit}
+      complete={repo.log.complete}
+      loading={repo.log.loading}
+      onselect={(oid) => void repo.log.select(oid)}
+      onneedmore={() => void repo.log.loadMore()}
     />
   {/if}
 </div>

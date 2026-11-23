@@ -1,3 +1,5 @@
+import type { GitObserver } from '../execution/observation.js';
+
 /**
  * 1 コマンド実行に必要な文脈。呼び出し側（core 層）が組み立てる。
  * git 層はここに書かれた値だけを使い、環境から勝手に何かを読まない。
@@ -16,4 +18,9 @@ export interface GitContext {
    */
   readonly env?: Readonly<Record<string, string>>;
   readonly signal?: AbortSignal;
+  /**
+   * この文脈で走る git すべての開始と終了を受け取る口（実行ログ・実行中の表示）。
+   * 観測点は spawn の 1 か所だけなので、コマンドを足しても通知を書き足す必要が無い。
+   */
+  readonly observe?: GitObserver;
 }

@@ -13,7 +13,7 @@
   import { untrack } from 'svelte';
   import { expoOut } from 'svelte/easing';
   import { fade, fly } from 'svelte/transition';
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import { CommandHold } from '../lib/commandHold.svelte.js';
 
   /*
@@ -30,11 +30,11 @@
   /*
    * 実行の有無をそのまま映さず、最低 500ms は残す（commandHold.svelte.ts）。
    * untrack で包むのは、update が読み書きする内部状態をこの effect の
-   * 依存に含めないため。見張るのは app.runningCommand だけでよい。
+   * 依存に含めないため。見張るのは shell.runningCommand だけでよい。
    */
   const hold = new CommandHold();
   $effect(() => {
-    const current = app.runningCommand;
+    const current = shell.runningCommand;
     untrack(() => hold.update(current));
     return () => hold.dispose();
   });
@@ -63,10 +63,10 @@
     -->
     <button
       class="idle"
-      disabled={app.activeId === null}
+      disabled={shell.activeId === null}
       title="このリポジトリをターミナルで開く"
       in:fade={{ duration: OUT_MS, delay: OUT_MS }}
-      onclick={() => void app.openTerminal()}
+      onclick={() => void shell.repo.tree.openTerminal()}
     >
       ターミナルで開く
     </button>

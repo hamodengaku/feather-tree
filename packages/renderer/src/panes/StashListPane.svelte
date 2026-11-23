@@ -2,8 +2,10 @@
   /*
    * Stash 解放モードの上半分（決定 31）。退避した stash の一覧。
    *
-   * 一覧は**このペインが見えているときにだけ**取る。他のモードでいる限り #28 は走らない
+   * 一覧は**Stash 解放モードが見えているときにだけ**取る。他のモードでいる限り #28 は走らない
    * （コミットログペインと同じ約束。見えていないもののために git を起動しない）。
+   * 取りに行くのは状態層（state/stash.svelte.ts の `StashStore`）で、モードに入った瞬間・タブを切り替えた瞬間に、
+   * まだ取っていなければ取る。取得済みならそのまま見せるだけで IPC は呼ばない（タブ切替の規約）。
    *
    * **仮想化していない。** stash スタックは reflog 1 本で、数百件になることはまず無い
    * （数万件になりうるコミットログとは前提が違う）。行の高さも可変にしてあるので、
@@ -14,15 +16,11 @@
    * 取り消すのに手間が掛かる（決定 16 の「不可逆なものは確認する」の一歩手前の配慮）。
    */
   import type { StashEntryDto } from '@feathertree/ipc';
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import FileContextMenu from '../components/FileContextMenu.svelte';
+  import { formatDateTime } from '../lib/format.js';
 
-  // モードに入った瞬間・タブを切り替えた瞬間に、まだ取っていなければ取る。
-  // 取得済みならそのまま見せるだけで IPC は呼ばない（タブ切替の規約）。
-  $effect(() => {
-    void app.activeId;
-    void app.ensureStashes();
-  });
+  const repo = $derived(shell.repo);
 
   let contextMenu = $state<{ x: number; y: number; entry: StashEntryDto } | null>(null);
 
@@ -36,16 +34,12 @@
     return { on: m[1] ?? null, text: m[2] ?? '' };
   }
 
-  function dateText(iso: string): string {
-    const at = new Date(iso);
-    if (Number.isNaN(at.getTime())) return iso;
-    const p2 = (n: number): string => String(n).padStart(2, '0');
-    return `${String(at.getFullYear())}-${p2(at.getMonth() + 1)}-${p2(at.getDate())} ${p2(at.getHours())}:${p2(at.getMinutes())}`;
-  }
+  /** 積んだ日時（ローカル時刻の YYYY-MM-DD HH:MM。読めなければ受け取った文字列のまま）。 */
+  const dateText = formatDateTime;
 
   function handleContextMenu(entry: StashEntryDto, event: MouseEvent): void {
     // 右クリックした行を選び直す。見えている詳細と操作の対象がずれないようにする
-    if (app.selectedStash !== entry.oid) void app.selectStash(entry.oid);
+    if (repo.stash.selected !== entry.oid) void repo.stash.select(entry.oid);
     contextMenu = { x: event.clientX, y: event.clientY, entry };
   }
 
@@ -58,40 +52,40 @@
   <header>
     <h2>stash</h2>
     <span class="meta">
-      {#if app.stashes.length > 0}
-        {app.stashes.length} 件
+      {#if repo.stash.stashes.length > 0}
+        {repo.stash.stashes.length} 件
       {/if}
     </span>
     <button
       class="reload"
-      disabled={app.busy || app.stashesLoading || app.activeId === null}
+      disabled={shell.busy || repo.stash.loading || shell.activeId === null}
       title="stash の一覧だけを取り直す（git stash list）"
-      onclick={() => void app.loadStashes()}
+      onclick={() => void repo.stash.reload()}
     >
       再読み込み
     </button>
   </header>
 
-  {#if app.activeId === null}
+  {#if shell.activeId === null}
     <p class="empty">リポジトリを開くと stash を表示します。</p>
-  {:else if app.stashesLoading && app.stashes.length === 0}
+  {:else if repo.stash.loading && repo.stash.stashes.length === 0}
     <p class="empty">読み込み中…</p>
-  {:else if app.stashes.length === 0}
+  {:else if repo.stash.stashes.length === 0}
     <p class="empty">
       stash はありません。Stash 保存モードで、変更と未追跡ファイルをすべて退避できます。
     </p>
   {:else}
     <div class="list" role="listbox" aria-label="stash の一覧">
-      {#each app.stashes as entry (entry.oid)}
+      {#each repo.stash.stashes as entry (entry.oid)}
         {@const parts = splitMessage(entry.message)}
         <div
           class="row"
-          class:selected={entry.oid === app.selectedStash}
+          class:selected={entry.oid === repo.stash.selected}
           role="option"
-          aria-selected={entry.oid === app.selectedStash}
+          aria-selected={entry.oid === repo.stash.selected}
           tabindex="-1"
           title={`${entry.ref}  ${entry.message}`}
-          onclick={() => void app.selectStash(entry.oid)}
+          onclick={() => void repo.stash.select(entry.oid)}
           oncontextmenu={(event) => {
             event.preventDefault();
             handleContextMenu(entry, event);
@@ -99,7 +93,7 @@
           onkeydown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault();
-              void app.selectStash(entry.oid);
+              void repo.stash.select(entry.oid);
             }
           }}
         >
@@ -133,19 +127,19 @@
     actions={[
       {
         label: 'ブランチに展開して stash を削除（pop）',
-        disabled: app.busy,
-        onclick: () => void app.applyStash(refOf(menu.entry), true),
+        disabled: shell.busy,
+        onclick: () => void repo.stash.apply(refOf(menu.entry), true),
       },
       {
         label: 'ブランチに展開して stash を残す（apply）',
-        disabled: app.busy,
-        onclick: () => void app.applyStash(refOf(menu.entry), false),
+        disabled: shell.busy,
+        onclick: () => void repo.stash.apply(refOf(menu.entry), false),
       },
       {
         label: 'stash を破棄（drop）',
         danger: true,
-        disabled: app.busy,
-        onclick: () => void app.dropStash(refOf(menu.entry)),
+        disabled: shell.busy,
+        onclick: () => void repo.stash.drop(refOf(menu.entry)),
       },
     ]}
   />

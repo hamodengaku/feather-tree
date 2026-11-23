@@ -9,7 +9,7 @@ import {
   readWorktreeBytes,
   writeWorktreeBytes,
 } from '../src/index.js';
-import { GIT_PATH, createFixture, type Fixture } from './fixture.js';
+import { GIT_PATH, createRepo, type TestRepo } from '@feathertree/testkit';
 
 /*
  * 対応表 #49（`cat-file --filters HEAD:<path>`、決定 33）と、作業ツリーのバイト読みの統合テスト。実 git を使う。
@@ -25,10 +25,10 @@ const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 const text = (b: Uint8Array): string => new TextDecoder().decode(b);
 
 describe('HEAD 版の実体取得（対応表 #49）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -102,10 +102,10 @@ describe('HEAD 版の実体取得（対応表 #49）', () => {
 });
 
 describe('index の段の実体取得（対応表 #49 の :<n>:、決定 34）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -164,10 +164,10 @@ describe('index の段の実体取得（対応表 #49 の :<n>:、決定 34）',
 });
 
 describe('作業ツリーへのバイト書き（git は 0 プロセス）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -183,10 +183,10 @@ describe('作業ツリーへのバイト書き（git は 0 プロセス）', () 
 });
 
 describe('作業ツリーのバイト読み（git は 0 プロセス）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -215,10 +215,10 @@ const lfsAvailable =
   process.env['FT_TEST_LFS'] === '1' && spawnSync(GIT_PATH, ['lfs', 'version'], { windowsHide: true }).status === 0;
 
 describe.runIf(lfsAvailable)('本物の Git LFS（FT_TEST_LFS=1）', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {

@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getFileDiff, getStatus, getUntrackedFileDiff } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, type TestRepo } from '@feathertree/testkit';
 
 const LF = String.fromCharCode(10);
 
 describe('diff (対応表 #18 / #19 / #52)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -148,10 +148,10 @@ describe('diff (対応表 #18 / #19 / #52)', () => {
 });
 
 describe('パッチ再構成のためのファイルヘッダ保存 (対応表 #33 / #34)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {

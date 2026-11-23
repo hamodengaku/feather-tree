@@ -10,9 +10,10 @@
    * 適用で書き換えるのは作業ツリーだけで、解決済みにするのは差分モードでのステージ（決定 30 と同じ）。
    */
   import type { ExcelConflictDto, ExcelViewDto } from '@feathertree/ipc';
-  import { app } from '../lib/appState.svelte.js';
-  import { blockedChoicesOf, unresolvedCount } from '@feathertree/conflict-plan';
+  import { shell } from '../state/index.js';
+  import { blockedChoicesOf, unresolvedCount } from '@feathertree/domain';
   import { bookRules } from '../lib/excelConflict.js';
+  import ConflictBar from './ConflictBar.svelte';
 
   interface Props {
     view: ExcelViewDto;
@@ -20,7 +21,9 @@
   }
 
   const { view, conflict }: Props = $props();
-  const ex = app.excel;
+  const repo = $derived(shell.repo);
+  /** いま見せているタブの Excel 差分の状態（タブを替えれば別の状態を指す）。 */
+  const ex = $derived(repo.excel);
 
   const cellMode = $derived(conflict.cellResolvable && view.sheets.length > 0 && view.sheets.every((s) => s.conflict != null));
   /** ブック全体の採り方の規則（書き込みと同じ）。どれかのシートがセル単位で採れなければ null。 */
@@ -29,7 +32,7 @@
   const blocked = $derived(rules === null ? { count: 0, first: null } : blockedChoicesOf(rules));
 
   function writeCells(): void {
-    void app.resolveExcelConflict({ kind: 'cells', choices: ex.choices.toDto() });
+    void ex.resolveConflict({ kind: 'cells', choices: ex.choices.toDto() });
   }
 
   /** 相手側を採れない所に相手側が指定されている最初の所へ。 */
@@ -50,71 +53,24 @@
   );
 </script>
 
-<div class="conflict-bar" role="region" aria-label="コンフリクトの解消">
-  <span
-    class="badge"
-    title={cellMode ? undefined : 'このファイルはファイル全体でのみ採用できます（左右のペインの右上のボタン）'}>コンフリクト</span
-  >
-  <span class="spacer"></span>
-  {#if cellMode && blocked.count > 0}
-    <button class="blocked-button" onclick={() => void showBlocked()}>相手側を採れない所 {blocked.count} 件</button>
-  {/if}
-  <button
-    class="abort"
-    disabled={app.busy}
-    title="作業ツリーと index をマージを始める前に戻します（確認があります）"
-    onclick={() => void app.abortMerge()}>マージをキャンセルする</button
-  >
-  {#if cellMode}
-    <button class="primary" disabled={app.busy || unresolved !== 0 || blocked.count > 0} title={writeTitle} onclick={writeCells}>
-      適用
-    </button>
-  {/if}
-</div>
+<!-- 帯そのもの（印・取り消し・適用の並びと見た目）は ConflictBar。ここは Excel に固有の中身だけを渡す。 -->
+<ConflictBar
+  busy={shell.busy}
+  badgeTitle={cellMode ? undefined : 'このファイルはファイル全体でのみ採用できます（左右のペインの右上のボタン）'}
+  onabort={() => void repo.refs.abortMerge()}
+  onapply={cellMode ? writeCells : undefined}
+  applyDisabled={unresolved !== 0 || blocked.count > 0}
+  applyTitle={writeTitle}
+>
+  {#snippet beforeAbort()}
+    {#if cellMode && blocked.count > 0}
+      <button class="blocked-button" onclick={() => void showBlocked()}>相手側を採れない所 {blocked.count} 件</button>
+    {/if}
+  {/snippet}
+</ConflictBar>
 
 <style>
-  .conflict-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 10px;
-    padding: 6px 8px;
-    border-bottom: 1px solid var(--app-border-subtle);
-    background: var(--app-bg-raised);
-    font-size: var(--app-font-size-ui);
-  }
-
-  .badge {
-    flex: 0 0 auto;
-    padding: 0 6px;
-    border-radius: var(--app-metric-radius);
-    border: 1px solid var(--app-text-conflict);
-    color: var(--app-text-conflict);
-    font-weight: 700;
-  }
-
-  /* マージをキャンセルする: 取り返しの付きにくい操作なので、少し目立たせる */
-  .abort:not(:disabled) {
-    border-color: var(--app-text-danger);
-    color: var(--app-text-danger);
-    font-weight: 700;
-  }
-
-  .abort:not(:disabled):hover {
-    background: color-mix(in srgb, var(--app-text-danger) 12%, transparent);
-  }
-
-  .spacer {
-    flex: 1 1 auto;
-  }
-
   .blocked-button {
     color: var(--app-text-danger);
-  }
-
-  button.primary:not(:disabled) {
-    border-color: var(--app-accent);
-    color: var(--app-accent);
-    font-weight: 700;
   }
 </style>

@@ -7,40 +7,46 @@ import type {
 } from '../model/types.js';
 
 /**
- * コンフリクトマーカーの解釈と、1 ブロック分の採用（対応表の対象外 — git を起動しない）。
+ * コンフリクトマーカーの走査と、1 ブロック分の採用（対応表の対象外 — git を起動しない）。
  *
- * ここは I/O も描画も知らない純関数。`commands/conflict.ts` がファイルの読み書きを担い、
- * この層は**文字列と行の構造**だけを扱う。
+ * **マーカーの走査はここが唯一の実装**（docs/08-refactor-plan.md 4.7）。テキストの表示と採用・CSV の両側の
+ * 組み立て（excel 層）・Unity の「マーカーが残っているか」（core）は、どれもこの走査の結果を使う。
+ * 以前は git 層（文字列の正規表現）・Unity（`^<{7}(?!<)`）・CSV（バイト単位）の 3 通りがあり、読み方が
+ * 少しずつ違った。
+ *
+ * **バイト列のまま走査する。** 記号（`<` `|` `=` `>` 空白）と改行（CR LF）はどれも ASCII で、UTF-8 の多バイト
+ * 文字にも Shift_JIS の 2 バイト目（0x40 以上）にも現れないので、文字コードを知らずに行と記号を読める。
+ * 採用の結果も元のバイト範囲を継ぎ合わせて作るので、文字コード・改行・BOM はそのまま残る
+ * （以前は UTF-8 の文字列に直して書き戻していたため、Shift_JIS のファイルを壊しえた）。
+ * UTF-16 は記号が 2 バイトになるので 1 件も見つからない（「マーカーが無い」に倒れる）。
  *
  * マーカーの長さは **7 文字固定**とする。git の `conflict-marker-size`（gitattributes）で
  * 長さを変えているリポジトリでは 1 件も見つからず、画面は「マーカーが見つからない」に倒れる
  * （＝外部ツールで解決してもらう）。誤って 8 文字以上の `<<<<<<<<` を含む本文を
  * マーカーと読み違えるより、見つけられないほうが安全なのでこちらを採る。
+ * 7 文字の後ろは「行末」か「空白 + ラベル」だけを認める（`=======` はラベルを持たない）。
  */
 
-const NL = String.fromCharCode(10);
-const CR = String.fromCharCode(13);
+const LF = 0x0a;
+const CR = 0x0d;
+const SPACE = 0x20;
+const OURS = 0x3c; /* < */
+const BASE = 0x7c; /* | */
+const SEPARATOR = 0x3d; /* = */
+const THEIRS = 0x3e; /* > */
 
-/*
- * マーカー行の判定。ラベル部は「空白 + 任意の文字列」。
- * `( .*)?$` の形にしてあるので 8 文字目が同じ記号なら一致しない（長さ 7 の固定）。
- * `|||||||` は文字クラスで書く（エスケープを重ねると読めなくなるため）。
+/**
+ * 走査の結果。行の位置はバイトの添字で持つ（行ごとの文字列は作らない。100MB のシーンでも
+ * 行の頭の表 1 本で済む）。
  */
-const OURS_MARKER = /^<<<<<<<( .*)?$/;
-const BASE_MARKER = /^[|]{7}( .*)?$/;
-const SEPARATOR_MARKER = /^={7}$/;
-const THEIRS_MARKER = /^>>>>>>>( .*)?$/;
-
-/** 行 1 本。終端記号を**行ごとに**持つので、CRLF と LF が混ざったファイルでも復元できる。 */
-export interface TextLine {
-  /** 終端記号を除いた本文。 */
-  readonly text: string;
-  /** その行の終端記号。ファイル末尾に改行が無い行だけ空文字。 */
-  readonly terminator: string;
-}
-
-export interface ConflictParse {
-  readonly lines: readonly TextLine[];
+export interface ConflictScan {
+  readonly bytes: Uint8Array;
+  /**
+   * 行の頭のバイト位置（0 始まりの行番号で引く）。最後に「終端」として `bytes.length` を 1 つ足してある
+   * （行 k は `[lineStarts[k], lineStarts[k + 1])`。終端記号を含む）。
+   */
+  readonly lineStarts: Uint32Array;
+  readonly lineCount: number;
   readonly blocks: readonly ConflictBlock[];
   /**
    * マーカーが壊れている（閉じていない・入れ子）。
@@ -61,42 +67,62 @@ export interface ConflictViewOptions {
 const DEFAULT_CONTEXT_LINES = 3;
 const DEFAULT_MAX_LINES = 20000;
 
-/**
- * 終端記号を保ったまま行に分ける。
- *
- * `split(NL)` を使わないのは、CRLF と「末尾に改行が無い」を区別できないため。
- * 採用の結果はこの配列をつなぎ直して書くので、ここで落とした情報はそのまま
- * ファイルの書き換え事故（改行コードの置換）になる。
- */
-export function splitLines(content: string): TextLine[] {
-  const out: TextLine[] = [];
-  let start = 0;
-  for (;;) {
-    const nl = content.indexOf(NL, start);
-    if (nl === -1) {
-      // 末尾に改行が無い場合の残り。空文字なら行として数えない
-      if (start < content.length) out.push({ text: content.slice(start), terminator: '' });
-      return out;
+const decoder = new TextDecoder('utf-8');
+
+/** 行の頭の表を作る。LF だけを行の区切りにする（CR LF の CR は本文の終わりの印として後で落とす）。 */
+function lineStartsOf(bytes: Uint8Array): Uint32Array {
+  let starts = new Uint32Array(1024);
+  let count = 0;
+  const push = (at: number): void => {
+    if (count === starts.length) {
+      const grown = new Uint32Array(starts.length * 2);
+      grown.set(starts);
+      starts = grown;
     }
-    const hasCr = nl > start && content.charCodeAt(nl - 1) === 13;
-    out.push({
-      text: content.slice(start, hasCr ? nl - 1 : nl),
-      terminator: hasCr ? CR + NL : NL,
-    });
-    start = nl + 1;
+    starts[count] = at;
+    count += 1;
+  };
+  let at = 0;
+  while (at < bytes.length) {
+    push(at);
+    const nl = bytes.indexOf(LF, at);
+    if (nl < 0) break;
+    at = nl + 1;
   }
+  // 終端（最後の行の終わり）
+  push(bytes.length);
+  return starts.subarray(0, count);
 }
 
-export function joinLines(lines: readonly TextLine[]): string {
-  let out = '';
-  for (const line of lines) out += line.text + line.terminator;
-  return out;
+/** 行 k の本文の終わり（CR LF / LF を含まない）。 */
+export function lineBodyEnd(scan: Pick<ConflictScan, 'bytes' | 'lineStarts'>, k: number): number {
+  const start = scan.lineStarts[k] ?? 0;
+  let end = scan.lineStarts[k + 1] ?? start;
+  // CR は LF の直前にあるときだけ終端記号の一部（以前の文字列版の splitLines と同じ）
+  if (end > start && scan.bytes[end - 1] === LF) {
+    end -= 1;
+    if (end > start && scan.bytes[end - 1] === CR) end -= 1;
+  }
+  return end;
 }
 
-/** マーカーのラベル（`<<<<<<< HEAD` の `HEAD`）。ラベルが無ければ空文字。 */
-function labelOf(match: RegExpExecArray): string {
-  const captured = match[1];
-  return captured === undefined ? '' : captured.slice(1);
+/** 行 k の本文（表示用。UTF-8 として読む）。 */
+export function lineText(scan: ConflictScan, k: number): string {
+  return decoder.decode(scan.bytes.subarray(scan.lineStarts[k] ?? 0, lineBodyEnd(scan, k)));
+}
+
+/**
+ * 行 k が記号 `symbol` のマーカーか。マーカーならラベル（空白の後ろ。無ければ空文字）を、違えば null を返す。
+ * `labelled` が偽（`=======`）なら、7 文字ちょうどの行だけを認める。
+ */
+function markerLabel(scan: ConflictScan, k: number, symbol: number, labelled: boolean): string | null {
+  const start = scan.lineStarts[k] ?? 0;
+  const end = lineBodyEnd(scan, k);
+  if (end - start < 7) return null;
+  for (let i = 0; i < 7; i += 1) if (scan.bytes[start + i] !== symbol) return null;
+  if (end - start === 7) return '';
+  if (!labelled || scan.bytes[start + 7] !== SPACE) return null;
+  return decoder.decode(scan.bytes.subarray(start + 8, end));
 }
 
 /**
@@ -106,23 +132,28 @@ function labelOf(match: RegExpExecArray): string {
  * `=======` や `>>>>>>>` は本文として扱う（Markdown の見出し下線が `=======` になるため、
  * これを壊れた印にすると普通のファイルが解決不能になる）。
  * ブロックの中で次の `<<<<<<<` に出会う／閉じないまま終端に着いたら malformed。
+ *
+ * malformed でも、そこまでに読めたブロックは返す。画面に「何も無い」と出すより、読めたところまで見せて
+ * **採用ボタンだけを消す**ほうが、外部ツールへ持っていく判断の材料になる（採否の判断は呼び出し側が行う）。
  */
-export function parseConflictMarkers(content: string): ConflictParse {
-  const lines = splitLines(content);
+export function scanConflictMarkers(bytes: Uint8Array): ConflictScan {
+  const lineStarts = lineStartsOf(bytes);
+  const lineCount = lineStarts.length - 1;
+  const partial: ConflictScan = { bytes, lineStarts, lineCount, blocks: [], malformed: false };
   const blocks: ConflictBlock[] = [];
   let malformed = false;
 
+  // 行頭が `<` でない行は読む必要が無い。多くの行をここで飛ばす（100MB のシーンを 1 行ずつ解かない）
+  const startsWith = (k: number, symbol: number): boolean => bytes[lineStarts[k] ?? 0] === symbol;
+
   let i = 0;
-  while (i < lines.length) {
-    const text = lines[i]?.text ?? '';
-    const start = OURS_MARKER.exec(text);
-    if (start === null) {
+  while (i < lineCount) {
+    const ourLabel = startsWith(i, OURS) ? markerLabel(partial, i, OURS, true) : null;
+    if (ourLabel === null) {
       i += 1;
       continue;
     }
 
-    const startLine = i + 1;
-    const ourLabel = labelOf(start);
     let baseLine: number | null = null;
     let baseLabel: string | null = null;
     let separatorLine: number | null = null;
@@ -130,34 +161,37 @@ export function parseConflictMarkers(content: string): ConflictParse {
     let theirLabel = '';
 
     let j = i + 1;
-    for (; j < lines.length; j += 1) {
-      const body = lines[j]?.text ?? '';
+    for (; j < lineCount; j += 1) {
+      const lead = bytes[lineStarts[j] ?? 0];
+      if (lead !== OURS && lead !== BASE && lead !== SEPARATOR && lead !== THEIRS) continue;
 
-      if (OURS_MARKER.test(body)) {
+      if (lead === OURS && markerLabel(partial, j, OURS, true) !== null) {
         // 入れ子。どちらの側の本文か決められないので、このファイルは触らない
         malformed = true;
         break;
       }
 
-      if (separatorLine === null && baseLine === null) {
-        const base = BASE_MARKER.exec(body);
+      if (separatorLine === null && baseLine === null && lead === BASE) {
+        const base = markerLabel(partial, j, BASE, true);
         if (base !== null) {
           baseLine = j + 1;
-          baseLabel = labelOf(base);
+          baseLabel = base;
           continue;
         }
       }
 
       if (separatorLine === null) {
-        if (SEPARATOR_MARKER.test(body)) separatorLine = j + 1;
+        if (lead === SEPARATOR && markerLabel(partial, j, SEPARATOR, false) !== null) separatorLine = j + 1;
         continue;
       }
 
-      const end = THEIRS_MARKER.exec(body);
-      if (end !== null) {
-        endLine = j + 1;
-        theirLabel = labelOf(end);
-        break;
+      if (lead === THEIRS) {
+        const end = markerLabel(partial, j, THEIRS, true);
+        if (end !== null) {
+          endLine = j + 1;
+          theirLabel = end;
+          break;
+        }
       }
     }
 
@@ -169,6 +203,7 @@ export function parseConflictMarkers(content: string): ConflictParse {
       break;
     }
 
+    const startLine = i + 1;
     const ourEnd = baseLine ?? separatorLine;
     blocks.push({
       index: blocks.length,
@@ -187,15 +222,15 @@ export function parseConflictMarkers(content: string): ConflictParse {
     i = endLine;
   }
 
-  /*
-   * malformed でも、そこまでに読めたブロックは返す。
-   * 画面に「何も無い」と出すより、読めたところまで見せて**採用ボタンだけを消す**ほうが、
-   * 外部ツールへ持っていく判断の材料になる（採否の判断は呼び出し側が malformed で行う）。
-   */
-  return { lines, blocks, malformed };
+  return { bytes, lineStarts, lineCount, blocks, malformed };
 }
 
-/** ブロックの各側が占める範囲（0 始まり・終端は含まない）。 */
+/** マーカーが 1 つでも始まっているか（読めたブロックがある、または壊れたマーカーがある）。 */
+export function hasConflictMarkers(scan: ConflictScan): boolean {
+  return scan.blocks.length > 0 || scan.malformed;
+}
+
+/** ブロックの各側が占める範囲（0 始まりの行番号・終端は含まない）。 */
 export function blockRanges(block: ConflictBlock): {
   readonly ours: readonly [number, number];
   readonly base: readonly [number, number] | null;
@@ -209,31 +244,46 @@ export function blockRanges(block: ConflictBlock): {
   };
 }
 
+/** 行 [from, to)（0 始まり）のバイト列（終端記号を含む）。 */
+function linesBytes(scan: ConflictScan, from: number, to: number): Uint8Array {
+  return scan.bytes.subarray(scan.lineStarts[from] ?? 0, scan.lineStarts[to] ?? scan.bytes.length);
+}
+
+function concat(parts: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
 /**
- * 1 ブロックだけを採用して、ファイル全体の行を作り直す。
+ * 1 ブロックだけを採用して、ファイル全体のバイト列を作り直す。
  *
  * マーカー行（`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`）と、採用しなかった側、
- * および共通祖先（diff3 スタイル）は落ちる。**他のブロックには一切触れない。**
+ * および共通祖先（diff3 スタイル）は落ちる。**他のブロックと、採用した側の本文には 1 バイトも触れない**
+ * （元のバイト範囲をそのまま継ぎ合わせる。文字コード・改行・BOM を保つ）。
  */
-export function resolveConflictBlock(
-  lines: readonly TextLine[],
-  block: ConflictBlock,
-  choice: ConflictChoice,
-): TextLine[] {
+export function resolveConflictBlock(scan: ConflictScan, block: ConflictBlock, choice: ConflictChoice): Uint8Array {
   const ranges = blockRanges(block);
-  const ours = lines.slice(ranges.ours[0], ranges.ours[1]);
-  const theirs = lines.slice(ranges.theirs[0], ranges.theirs[1]);
-
+  const ours = linesBytes(scan, ranges.ours[0], ranges.ours[1]);
+  const theirs = linesBytes(scan, ranges.theirs[0], ranges.theirs[1]);
   const picked =
     choice === 'ours'
-      ? ours
+      ? [ours]
       : choice === 'theirs'
-        ? theirs
+        ? [theirs]
         : choice === 'ours-theirs'
-          ? [...ours, ...theirs]
-          : [...theirs, ...ours];
+          ? [ours, theirs]
+          : [theirs, ours];
 
-  const next = [...lines.slice(0, block.startLine - 1), ...picked, ...lines.slice(block.endLine)];
+  const before = linesBytes(scan, 0, block.startLine - 1);
+  const after = linesBytes(scan, block.endLine, scan.lineCount);
+  let out = concat([before, ...picked, after]);
 
   /*
    * 元のファイルが改行で終わっていなければ、その性質を保つ。
@@ -242,13 +292,14 @@ export function resolveConflictBlock(
    * **採用した最後の行の改行が残り、ファイルに改行が 1 つ増える**。git の diff に
    * 「\ No newline at end of file」の出入りとして現れてしまうので、ここで落とす。
    */
-  const lastOriginal = lines[lines.length - 1];
-  if (block.endLine === lines.length && lastOriginal?.terminator === '') {
-    const last = next[next.length - 1];
-    if (last !== undefined) next[next.length - 1] = { text: last.text, terminator: '' };
+  const lastIndex = block.endLine - 1;
+  const endsWithoutNewline =
+    block.endLine === scan.lineCount && lineBodyEnd(scan, lastIndex) === (scan.lineStarts[lastIndex + 1] ?? 0);
+  if (endsWithoutNewline && out.length > 0 && out[out.length - 1] === LF) {
+    const cut = out.length >= 2 && out[out.length - 2] === CR ? 2 : 1;
+    out = out.subarray(0, out.length - cut);
   }
-
-  return next;
+  return out;
 }
 
 /**
@@ -257,10 +308,11 @@ export function resolveConflictBlock(
  * ファイル全体は出さない。**衝突のまわりだけ**を diff の hunk と同じ見え方で並べる
  * （利用者が読みたいのはマーカーの中身であり、無関係な数千行ではない）。
  * 文脈行が隣のブロックと重ならないよう、前のブロックが使い切った位置から切り出す。
+ * 本文は UTF-8 として読む（表示だけ。書き戻しはバイト列のまま）。
  */
 export function buildConflictFile(
   path: string,
-  parse: ConflictParse,
+  scan: ConflictScan,
   options: ConflictViewOptions = {},
 ): ConflictFile {
   const contextLines = Math.max(0, options.contextLines ?? DEFAULT_CONTEXT_LINES);
@@ -272,15 +324,15 @@ export function buildConflictFile(
   /** ここまでの行は既にどこかの節で出した（0 始まり）。 */
   let consumed = 0;
 
-  parse.blocks.forEach((block, position) => {
+  scan.blocks.forEach((block, position) => {
     const ranges = blockRanges(block);
     const startIndex = block.startLine - 1;
     const endIndex = block.endLine - 1;
-    const nextStart = parse.blocks[position + 1]?.startLine;
+    const nextStart = scan.blocks[position + 1]?.startLine;
 
     const beforeFrom = Math.max(consumed, startIndex - contextLines);
     const afterTo = Math.min(
-      nextStart === undefined ? parse.lines.length : nextStart - 1,
+      nextStart === undefined ? scan.lineCount : nextStart - 1,
       endIndex + 1 + contextLines,
     );
 
@@ -293,7 +345,7 @@ export function buildConflictFile(
         fileTruncated = true;
         return;
       }
-      lines.push({ kind, text: parse.lines[index]?.text ?? '', lineNo: index + 1 });
+      lines.push({ kind, text: lineText(scan, index), lineNo: index + 1 });
       budget -= 1;
     };
 
@@ -327,7 +379,7 @@ export function buildConflictFile(
   return {
     path,
     binary: false,
-    malformed: parse.malformed,
+    malformed: scan.malformed,
     sections,
     truncated: fileTruncated,
   };

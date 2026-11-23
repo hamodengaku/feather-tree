@@ -1,37 +1,19 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CommandLog, DEFAULT_SETTINGS, SessionManager, type AppSettings } from '@feathertree/core';
-import { createService, type Service } from '../src/handlers/service.js';
+import { createRepo, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
+import type { CommandLogEntryDto } from '@feathertree/ipc';
+import { confirmed, createTestHost, failure, unwrap, type TestHost } from './testHost.js';
 
 /*
- * Unity モードの IPC ハンドラ（Phase 12 M4 / 決定 32）。
+ * Unity モードの窓口（Phase 12 M4 / 決定 32）。
  *
  * 見るのは main の責務だけ——**パスの検証**と、
  * 「展開できないときも落ちずに理由を返す」こと。
  * 中身の正しさは unity 層と core の unityStage.test.ts で確かめてある。
  */
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/main-unity-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
 const LF = String.fromCharCode(10);
-
-function git(cwd: string, args: readonly string[]): Promise<void> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], {
-      cwd,
-      shell: false,
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    child.on('error', rej);
-    child.on('close', (code) =>
-      code === 0 ? res() : rej(new Error('git failed: ' + String(code))),
-    );
-  });
-}
 
 function prefab(scale: string): string {
   return [
@@ -52,62 +34,20 @@ function prefab(scale: string): string {
   ].join(LF);
 }
 
-describe('Unity モードの IPC ハンドラ', () => {
+describe('Unity モードの窓口', () => {
+  let repo: TestRepo;
   let dir: string;
-  let service: Service;
-  let settings: AppSettings;
+  let t: TestHost;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
-
-    settings = DEFAULT_SETTINGS;
-    const commandLog = new CommandLog();
-    const sessions = new SessionManager({
-      gitPath: GIT_PATH,
-      tempDir: join(dir, '.ft-tmp'),
-      commandLog,
-      settings: () => settings,
-    });
-
-    service = createService({
-      appInfo: () => ({
-        appVersion: '0',
-        electronVersion: '0',
-        chromeVersion: '0',
-        nodeVersion: '0',
-        userDataDir: dir,
-        isPackaged: false,
-      }),
-      git: () => ({ gitPath: GIT_PATH, source: 'path' }),
-      gitVersion: () => null,
-      sshPath: () => null,
-      settings: () => settings,
-      updateSettings: (patch) => {
-        settings = { ...settings, ...patch } as AppSettings;
-        return Promise.resolve(settings);
-      },
-      reloadGit: () => Promise.resolve(),
-      sessions: () => sessions,
-      commandLog: () => commandLog,
-      pickDirectory: () => Promise.resolve(null),
-      pickFile: () => Promise.resolve(null),
-      notifyCloneProgress: () => undefined,
-      openPath: () => Promise.resolve(''),
-      showItemInFolder: () => undefined,
-      resolveTerminal: () => Promise.resolve(null),
-      launchTerminal: () => undefined,
-    });
+    repo = await createRepo({ suite: 'main-unity-tests' });
+    dir = repo.dir;
+    t = createTestHost(dir);
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
-      () => undefined,
-    );
+    t.host.abortAll();
+    await repo.cleanup();
   });
 
   async function write(rel: string, content: string): Promise<void> {
@@ -119,26 +59,35 @@ describe('Unity モードの IPC ハンドラ', () => {
   async function openWithEdit(): Promise<string> {
     await write('Assets/Player.prefab', prefab('1'));
     await write('Assets/Script.cs', 'class A {}' + LF);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Assets/Player.prefab', prefab('2.5'));
-    return (await service.sessionOpen(dir)).id;
+    return t.open(dir);
   }
+
+  /** 実行ログの新しい順。 */
+  const recent = async (limit: number): Promise<readonly CommandLogEntryDto[]> =>
+    unwrap(await t.api.diagnostics.commandLog({ limit }));
+
+  const getView = async (id: string, path: string, staged: boolean) =>
+    unwrap(await t.api.unity.getView({ session: id, path, staged }));
+  const getNode = async (id: string, path: string, staged: boolean, nodeId: string) =>
+    unwrap(await t.api.unity.getNode({ session: id, path, staged, nodeId }));
 
   it('未マージなら自分側と相手側を比べ、conflict を載せてステージ不可で返す', async () => {
     await write('Assets/Player.prefab', prefab('1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'base']);
-    await git(dir, ['switch', '-c', 'topic']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'base']);
+    await runGit(dir, ['switch', '-c', 'topic']);
     await write('Assets/Player.prefab', prefab('2'));
-    await git(dir, ['commit', '-am', 'topic']);
-    await git(dir, ['switch', 'main']);
+    await runGit(dir, ['commit', '-am', 'topic']);
+    await runGit(dir, ['switch', 'main']);
     await write('Assets/Player.prefab', prefab('3'));
-    await git(dir, ['commit', '-am', 'main']);
-    await git(dir, ['merge', 'topic']).catch(() => undefined);
-    const id = (await service.sessionOpen(dir)).id;
+    await runGit(dir, ['commit', '-am', 'main']);
+    await runGit(dir, ['merge', 'topic']).catch(() => undefined);
+    const id = await t.open(dir);
 
-    const view = await service.unityGetView(id, 'Assets/Player.prefab', false);
+    const view = await getView(id, 'Assets/Player.prefab', false);
     expect(view.format).toBe('yaml');
     expect(view.stageable).toBe(false);
     expect(view.refusal).toBe('conflict');
@@ -152,72 +101,92 @@ describe('Unity モードの IPC ハンドラ', () => {
       entries: [{ id: '101', unit: '100', auto: null }],
     });
 
-    const scale = (await service.unityGetNode(id, 'Assets/Player.prefab', false, '101'))?.rows.find(
-      (r) => r.key === 'm_LocalScale.x',
-    );
+    const scale = (await getNode(id, 'Assets/Player.prefab', false, '101'))?.rows.find((r) => r.key === 'm_LocalScale.x');
     expect(scale).toMatchObject({ state: 'changed', before: '3', after: '2', selection: null });
 
     // 書き出し。計画に無い単位・古い合言葉は断る
     const token = view.conflict?.token ?? '';
-    await expect(
-      service.unityResolveConflict(id, { path: 'Assets/Player.prefab', token, choices: [{ unit: '101', side: 'ours' }] }),
-    ).rejects.toThrow();
-    await expect(
-      service.unityResolveConflict(id, { path: 'Assets/Player.prefab', token: 'stale', choices: [{ unit: '100', side: 'ours' }] }),
-    ).rejects.toMatchObject({ dto: { kind: 'diff-stale' } });
+    expect(
+      (
+        await t.api.unity.resolveConflict({
+          session: id,
+          path: 'Assets/Player.prefab',
+          token,
+          choices: [{ unit: '101', side: 'ours' }],
+        })
+      ).ok,
+    ).toBe(false);
+    expect(
+      failure(
+        await t.api.unity.resolveConflict({
+          session: id,
+          path: 'Assets/Player.prefab',
+          token: 'stale',
+          choices: [{ unit: '100', side: 'ours' }],
+        }),
+      ).kind,
+    ).toBe('diff-stale');
 
-    await service.unityResolveConflict(id, {
-      path: 'Assets/Player.prefab',
-      token,
-      choices: [{ unit: '100', side: 'theirs' }],
-    });
-    const after = await service.unityGetView(id, 'Assets/Player.prefab', false);
+    unwrap(
+      await t.api.unity.resolveConflict({
+        session: id,
+        path: 'Assets/Player.prefab',
+        token,
+        choices: [{ unit: '100', side: 'theirs' }],
+      }),
+    );
+    const after = await getView(id, 'Assets/Player.prefab', false);
     expect(after.conflict?.worktreeHasMarkers).toBe(false);
     expect(after.conflict?.token).not.toBe(token);
   });
 
   it('作業ツリーを手で編集していたら、書き出しは確認を求める', async () => {
     await write('Assets/Player.prefab', prefab('1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'base']);
-    await git(dir, ['switch', '-c', 'topic']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'base']);
+    await runGit(dir, ['switch', '-c', 'topic']);
     await write('Assets/Player.prefab', prefab('2'));
-    await git(dir, ['commit', '-am', 'topic']);
-    await git(dir, ['switch', 'main']);
+    await runGit(dir, ['commit', '-am', 'topic']);
+    await runGit(dir, ['switch', 'main']);
     await write('Assets/Player.prefab', prefab('3'));
-    await git(dir, ['commit', '-am', 'main']);
-    await git(dir, ['merge', 'topic']).catch(() => undefined);
+    await runGit(dir, ['commit', '-am', 'main']);
+    await runGit(dir, ['merge', 'topic']).catch(() => undefined);
     await write('Assets/Player.prefab', prefab('7'));
-    const id = (await service.sessionOpen(dir)).id;
-    const view = await service.unityGetView(id, 'Assets/Player.prefab', false);
-    const req = { path: 'Assets/Player.prefab', token: view.conflict?.token ?? '', choices: [{ unit: '100', side: 'ours' as const }] };
+    const id = await t.open(dir);
+    const view = await getView(id, 'Assets/Player.prefab', false);
+    const req = {
+      session: id,
+      path: 'Assets/Player.prefab',
+      token: view.conflict?.token ?? '',
+      choices: [{ unit: '100', side: 'ours' as const }],
+    };
 
-    await expect(service.unityResolveConflict(id, req)).rejects.toMatchObject({ dto: { kind: 'needs-confirmation' } });
-    await service.unityResolveConflict(id, req, true);
+    expect(failure(await t.api.unity.resolveConflict(req)).kind).toBe('needs-confirmation');
+    unwrap(await confirmed(t.api, t.api.unity.resolveConflict(req)));
   });
 
   it('マージをキャンセルは確認を求め、承認すれば #51 を打つ', async () => {
     await write('Assets/Player.prefab', prefab('1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'base']);
-    await git(dir, ['switch', '-c', 'topic']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'base']);
+    await runGit(dir, ['switch', '-c', 'topic']);
     await write('Assets/Player.prefab', prefab('2'));
-    await git(dir, ['commit', '-am', 'topic']);
-    await git(dir, ['switch', 'main']);
+    await runGit(dir, ['commit', '-am', 'topic']);
+    await runGit(dir, ['switch', 'main']);
     await write('Assets/Player.prefab', prefab('3'));
-    await git(dir, ['commit', '-am', 'main']);
-    await git(dir, ['merge', 'topic']).catch(() => undefined);
-    const id = (await service.sessionOpen(dir)).id;
+    await runGit(dir, ['commit', '-am', 'main']);
+    await runGit(dir, ['merge', 'topic']).catch(() => undefined);
+    const id = await t.open(dir);
 
-    await expect(service.mergeAbort(id)).rejects.toMatchObject({ dto: { kind: 'needs-confirmation' } });
-    await service.mergeAbort(id, true);
-    const ran = service.commandLogRecent(50).some((e) => e.args[0] === 'merge' && e.args[1] === '--abort');
+    expect(failure(await t.api.branch.abortMerge({ session: id })).kind).toBe('needs-confirmation');
+    unwrap(await confirmed(t.api, t.api.branch.abortMerge({ session: id })));
+    const ran = (await recent(50)).some((e) => logLabel(e)[0] === 'merge' && logLabel(e)[1] === '--abort');
     expect(ran).toBe(true);
   });
 
   it('ヒエラルキーを返す。プロパティの表は含めない（DTO を小さく保つ）', async () => {
     const id = await openWithEdit();
-    const view = await service.unityGetView(id, 'Assets/Player.prefab', false);
+    const view = await getView(id, 'Assets/Player.prefab', false);
 
     expect(view.format).toBe('yaml');
     expect(view.stageable).toBe(true);
@@ -230,14 +199,14 @@ describe('Unity モードの IPC ハンドラ', () => {
 
   it('変更のある節までの経路に hasChangedDescendant が立つ（要件 7 の自動展開）', async () => {
     const id = await openWithEdit();
-    const view = await service.unityGetView(id, 'Assets/Player.prefab', false);
+    const view = await getView(id, 'Assets/Player.prefab', false);
     expect(view.nodes[0]).toMatchObject({ name: 'Player', hasChangedDescendant: true });
     expect(view.nodes[1]).toMatchObject({ name: 'Transform', mark: 'changed' });
   });
 
   it('選んだノードの表と、ステージの座標を返す', async () => {
     const id = await openWithEdit();
-    const detail = await service.unityGetNode(id, 'Assets/Player.prefab', false, '101');
+    const detail = await getNode(id, 'Assets/Player.prefab', false, '101');
     expect(detail).not.toBeNull();
 
     const scale = detail?.rows.find((r) => r.key === 'm_LocalScale.x');
@@ -255,16 +224,13 @@ describe('Unity モードの IPC ハンドラ', () => {
 
   it('同じ行に乗る変更の数を添える（押す前に分かるように）', async () => {
     await write('Assets/Player.prefab', prefab('1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     // x と y の両方を変える。1 行なので片方だけは入れられない
-    await write(
-      'Assets/Player.prefab',
-      prefab('1').replace('{x: 1, y: 1, z: 1}', '{x: 2, y: 3, z: 1}'),
-    );
-    const id = (await service.sessionOpen(dir)).id;
+    await write('Assets/Player.prefab', prefab('1').replace('{x: 1, y: 1, z: 1}', '{x: 2, y: 3, z: 1}'));
+    const id = await t.open(dir);
 
-    const detail = await service.unityGetNode(id, 'Assets/Player.prefab', false, '101');
+    const detail = await getNode(id, 'Assets/Player.prefab', false, '101');
     const x = detail?.rows.find((r) => r.key === 'm_LocalScale.x');
     expect(x?.state).toBe('changed');
     expect(x?.alsoStages).toBe(1);
@@ -272,12 +238,12 @@ describe('Unity モードの IPC ハンドラ', () => {
 
   it('知らないノード id には null を返す', async () => {
     const id = await openWithEdit();
-    expect(await service.unityGetNode(id, 'Assets/Player.prefab', false, '999')).toBeNull();
+    expect(await getNode(id, 'Assets/Player.prefab', false, '999')).toBeNull();
   });
 
   it('.prefab / .unity 以外は not-prefab（エラーにはしない）', async () => {
     const id = await openWithEdit();
-    const view = await service.unityGetView(id, 'Assets/Script.cs', false);
+    const view = await getView(id, 'Assets/Script.cs', false);
     expect(view.format).toBe('not-prefab');
     expect(view.nodes).toHaveLength(0);
     expect(view.stageable).toBe(false);
@@ -285,12 +251,12 @@ describe('Unity モードの IPC ハンドラ', () => {
 
   it('バイナリシリアライズの .prefab は binary（展開できません）', async () => {
     await write('Assets/Bin.prefab', 'UnityFS' + String.fromCharCode(0) + 'binary');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Assets/Bin.prefab', 'UnityFS' + String.fromCharCode(0) + 'changed');
-    const id = (await service.sessionOpen(dir)).id;
+    const id = await t.open(dir);
 
-    const view = await service.unityGetView(id, 'Assets/Bin.prefab', false);
+    const view = await getView(id, 'Assets/Bin.prefab', false);
     expect(view.format).toBe('binary');
     expect(view.stageable).toBe(false);
   });
@@ -303,22 +269,22 @@ describe('Unity モードの IPC ハンドラ', () => {
       '',
     ].join(LF);
     await write('Assets/Lfs.prefab', pointer);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Assets/Lfs.prefab', pointer.replace('12345', '99999'));
-    const id = (await service.sessionOpen(dir)).id;
+    const id = await t.open(dir);
 
-    expect((await service.unityGetView(id, 'Assets/Lfs.prefab', false)).format).toBe('binary');
+    expect((await getView(id, 'Assets/Lfs.prefab', false)).format).toBe('binary');
   });
 
   it('新規ファイル（未追跡）は表示できるがステージはできない', async () => {
     await write('Assets/Keep.txt', 'x');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Assets/New.prefab', prefab('1'));
-    const id = (await service.sessionOpen(dir)).id;
+    const id = await t.open(dir);
 
-    const view = await service.unityGetView(id, 'Assets/New.prefab', false);
+    const view = await getView(id, 'Assets/New.prefab', false);
     expect(view.format).toBe('yaml');
     // 全ノードが追加として見える
     expect(view.nodes.every((n) => n.mark === 'added')).toBe(true);
@@ -348,33 +314,30 @@ describe('Unity モードの IPC ハンドラ', () => {
 
     await write('Assets/Player.prefab', withScript('1'));
     await write('Assets/Scripts/WeaponController.cs', 'class A {}' + LF);
-    await write(
-      'Assets/Scripts/WeaponController.cs.meta',
-      ['fileFormatVersion: 2', 'guid: ' + guid, ''].join(LF),
-    );
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await write('Assets/Scripts/WeaponController.cs.meta', ['fileFormatVersion: 2', 'guid: ' + guid, ''].join(LF));
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Assets/Player.prefab', withScript('0'));
-    const id = (await service.sessionOpen(dir)).id;
+    const id = await t.open(dir);
 
     // 索引を作る前は guid の先頭 8 桁
-    const before = await service.unityGetView(id, 'Assets/Player.prefab', false);
+    const before = await getView(id, 'Assets/Player.prefab', false);
     expect(before.nodes.map((n) => n.name)).toContain('MonoBehaviour (a1b2c3d4)');
 
-    const indexed = await service.unityIndexScripts(id);
+    const indexed = unwrap(await t.api.unity.indexScripts({ session: id }));
     expect(indexed.resolved).toBe(1);
 
     // 索引の後はスクリプト名（ビューは作り直される）
-    const after = await service.unityGetView(id, 'Assets/Player.prefab', false);
+    const after = await getView(id, 'Assets/Player.prefab', false);
     expect(after.nodes.map((n) => n.name)).toContain('WeaponController');
   });
 
   it('押すたびに走査し直す（後から足したスクリプトを拾えるように）', async () => {
     const id = await openWithEdit();
-    await service.unityIndexScripts(id);
-    const first = service.commandLogRecent(50).filter((e) => e.args[0] === 'scan-meta').length;
-    await service.unityIndexScripts(id);
-    const second = service.commandLogRecent(50).filter((e) => e.args[0] === 'scan-meta').length;
+    unwrap(await t.api.unity.indexScripts({ session: id }));
+    const first = (await recent(50)).filter((e) => logLabel(e)[0] === 'scan-meta').length;
+    unwrap(await t.api.unity.indexScripts({ session: id }));
+    const second = (await recent(50)).filter((e) => logLabel(e)[0] === 'scan-meta').length;
     expect(first).toBe(1);
     expect(second).toBe(2);
   });
@@ -382,18 +345,22 @@ describe('Unity モードの IPC ハンドラ', () => {
   it('リポジトリ外のパスは拒否する', async () => {
     const id = await openWithEdit();
     const outside = '..' + String.fromCharCode(47) + 'outside.prefab';
-    await expect(service.unityGetView(id, outside, false)).rejects.toThrow();
-    await expect(service.unityGetNode(id, outside, false, '100')).rejects.toThrow();
+    expect(failure(await t.api.unity.getView({ session: id, path: outside, staged: false })).kind).toBe('invalid-path');
+    expect(failure(await t.api.unity.getNode({ session: id, path: outside, staged: false, nodeId: '100' })).kind).toBe(
+      'invalid-path',
+    );
   });
 
   it('知らないセッションは拒否する', async () => {
-    await expect(service.unityGetView('nope', 'Assets/Player.prefab', false)).rejects.toThrow();
+    expect(failure(await t.api.unity.getView({ session: 'nope', path: 'Assets/Player.prefab', staged: false })).kind).toBe(
+      'no-session',
+    );
   });
 
   it('#48 と diff が実行ログに残る（実行ログに出ない git を作らない）', async () => {
     const id = await openWithEdit();
-    await service.unityGetView(id, 'Assets/Player.prefab', false);
-    const logged = service.commandLogRecent(50).map((e) => e.args.join(' '));
+    await getView(id, 'Assets/Player.prefab', false);
+    const logged = (await recent(50)).map((e) => logLabel(e).join(' '));
     expect(logged.some((a) => a.startsWith('show '))).toBe(true);
     expect(logged.some((a) => a.startsWith('read-worktree '))).toBe(true);
   });
@@ -406,13 +373,11 @@ describe('Unity モードの IPC ハンドラ', () => {
    */
   it('ファイルを選ぶときの git プロセス数が対応表どおり', async () => {
     const id = await openWithEdit();
-    const before = service.commandLogRecent(200).length;
+    const before = (await recent(200)).length;
 
-    await service.unityGetView(id, 'Assets/Player.prefab', false);
-    const unstaged = service
-      .commandLogRecent(200)
-      .slice(0, service.commandLogRecent(200).length - before)
-      .map((e) => e.args[0]);
+    await getView(id, 'Assets/Player.prefab', false);
+    const all = await recent(200);
+    const unstaged = all.slice(0, all.length - before).map((e) => logLabel(e)[0]);
 
     // read-worktree は git を起動しない（ログには出るがプロセスではない）
     expect(unstaged.filter((a) => a !== 'read-worktree')).toEqual(['diff', 'show']);
@@ -420,18 +385,16 @@ describe('Unity モードの IPC ハンドラ', () => {
 
   it('ステージ済みを選ぶと #48 が 2 回（旧＝HEAD・新＝index）', async () => {
     await write('Assets/Player.prefab', prefab('1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Assets/Player.prefab', prefab('2.5'));
-    await git(dir, ['add', 'Assets/Player.prefab']);
-    const id = (await service.sessionOpen(dir)).id;
-    const before = service.commandLogRecent(200).length;
+    await runGit(dir, ['add', 'Assets/Player.prefab']);
+    const id = await t.open(dir);
+    const before = (await recent(200)).length;
 
-    await service.unityGetView(id, 'Assets/Player.prefab', true);
-    const staged = service
-      .commandLogRecent(200)
-      .slice(0, service.commandLogRecent(200).length - before)
-      .map((e) => e.args[0]);
+    await getView(id, 'Assets/Player.prefab', true);
+    const all = await recent(200);
+    const staged = all.slice(0, all.length - before).map((e) => logLabel(e)[0]);
 
     expect(staged.filter((a) => a === 'show')).toHaveLength(2);
     expect(staged.filter((a) => a === 'diff')).toHaveLength(1);
@@ -440,11 +403,11 @@ describe('Unity モードの IPC ハンドラ', () => {
 
   it('同じファイルを選び直しても git を増やさない（キャッシュが効く）', async () => {
     const id = await openWithEdit();
-    await service.unityGetView(id, 'Assets/Player.prefab', false);
-    const after = service.commandLogRecent(200).length;
+    await getView(id, 'Assets/Player.prefab', false);
+    const after = (await recent(200)).length;
 
-    await service.unityGetView(id, 'Assets/Player.prefab', false);
-    await service.unityGetNode(id, 'Assets/Player.prefab', false, '101');
-    expect(service.commandLogRecent(200)).toHaveLength(after);
+    await getView(id, 'Assets/Player.prefab', false);
+    await getNode(id, 'Assets/Player.prefab', false, '101');
+    expect(await recent(200)).toHaveLength(after);
   });
 });

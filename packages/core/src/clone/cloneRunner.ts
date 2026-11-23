@@ -5,6 +5,7 @@ import {
   FETCH_ALL_BRANCHES_REFSPEC,
   GitCancelledError,
   GitNotFoundError,
+  classifyGitFailure,
   cloneRepository,
   fetchUnshallow,
   getLfsVersion,
@@ -21,15 +22,17 @@ import {
   MAX_HINTS,
   type CloneHint,
 } from '../policy/cloneHints.js';
+import { createGitObserver, type ObservedEnd } from '../diagnostics/gitObserver.js';
+import { toMappedError } from '../policy/errorMapping.js';
 import { redactUrl } from '../policy/redactUrl.js';
-import { toMappedError } from '../session/repositorySession.js';
 import { CloneProgressTracker, type CloneMode, type CloneStage, type CloneStep } from './cloneProgress.js';
 
 /*
  * クローンの手順を順に実行する（対応表 #37〜#41、飛ばす条件は同表の注記）。
  *
- * セッションが立つ前の実行なので RepositorySession.track() を通らない。
- * コマンドログへの記録（決定 16 の透明性）はここで 1 手ずつ直接行う。
+ * セッションが立つ前の実行なので RepositorySession の文脈を通らないが、記録は同じ観測の口
+ * （diagnostics/gitObserver.ts）で行う。文脈に載せておけば、git 層の spawn の 1 か所から
+ * 実際の引数でコマンドログ（決定 16 の透明性）に載る。生ログ（コピー用）はその記録から組み立てる。
  * git の失敗・中止は例外にせず、結果（ヒント・生ログ・残りのコマンド）にして返す。
  */
 
@@ -86,6 +89,8 @@ export type CloneProgressListener = (stages: CloneStage[], urgent: boolean) => v
 const CONFIG_COMMAND = "git config remote.origin.fetch '" + FETCH_ALL_BRANCHES_REFSPEC + "'";
 const UNSHALLOW_COMMAND = 'git fetch --unshallow';
 const LFS_PULL_COMMAND = 'git lfs pull';
+/** 利用者が中止した手の記録（コマンドログと生ログ）。 */
+const CANCELLED_NOTE = '（利用者が中止）';
 
 const MODE_LABEL: Record<CloneMode, string> = {
   normal: '通常',
@@ -128,45 +133,50 @@ export async function runClone(
    */
   const isAborted = (): boolean => signal?.aborted === true;
 
+  /**
+   * 観測の口が記録した終了。exec が 1 手ぶんずつ取り出して生ログに書く。
+   * セッションと違い成功の stderr（進捗・警告）もコマンドログに残し、中止は「（利用者が中止）」と残す（以前の記録のまま）。
+   * URL の資格情報（https://user:TOKEN@host/... 等）は観測の口が伏せる（脆弱性診断 §11）。
+   * 実際に git へ渡す引数（cloneRepository 呼び出し）はこの記録を経由しないため影響しない。
+   */
+  const ended: ObservedEnd[] = [];
+  const observe = createGitObserver({
+    commandLog: deps.commandLog,
+    stderrOnSuccess: true,
+    cancelledNote: CANCELLED_NOTE,
+    onEnd: (end) => ended.push(end),
+  });
+
   const ctxAt = (cwd: string): GitContext => ({
     gitPath: deps.gitPath,
     cwd,
     tempDir: deps.tempDir,
     ...(deps.env === undefined || Object.keys(deps.env).length === 0 ? {} : { env: deps.env }),
     ...(signal === undefined ? {} : { signal }),
+    observe,
   });
 
-  const record = (cwd: string, args: readonly string[], exitCode: number, elapsedMs: number, stderr: string): void => {
-    // args には clone の引数として req.url がそのまま入る。コマンドログ（実行ログパネル）・
-    // 生ログのどちらにも渡すので、ここで一括して資格情報を伏せる（脆弱性診断 §11）。
-    // 実際に git へ渡す引数（cloneRepository 呼び出し）はこの関数を経由しないため影響しない。
-    const safeArgs = args.map(redactUrl);
-    const trimmed = redactUrl(stderr.trim());
-    deps.commandLog.add({ cwd, args: safeArgs, exitCode, elapsedMs, ...(trimmed.length > 0 ? { stderr: trimmed } : {}) });
+  /** 生ログに 1 手ぶんを書く。stderr は成功なら git の出力、失敗なら利用者向けに整えたもの。 */
+  const writeLog = (end: ObservedEnd, stderr: string): void => {
     log.push(
-      '$ git ' + safeArgs.join(' '),
-      '  (場所: ' + cwd + ')',
-      '  終了コード ' + String(exitCode) + '（' + (elapsedMs / 1000).toFixed(1) + ' 秒）',
-      ...(trimmed.length > 0 ? [cleanStderr(trimmed)] : []),
+      '$ git ' + end.label.join(' '),
+      '  (場所: ' + end.cwd + ')',
+      '  終了コード ' + String(end.exitCode) + '（' + (end.elapsedMs / 1000).toFixed(1) + ' 秒）',
+      ...(stderr.length > 0 ? [cleanStderr(stderr)] : []),
       '',
     );
   };
 
-  /** 1 手を実行して記録する。stage を持たない手（通常クローンの LFS 確認）は step を null にする。 */
-  const exec = async (
-    step: CloneStep | null,
-    cwd: string,
-    args: readonly string[],
-    body: () => Promise<GitExit>,
-  ): Promise<StepRun> => {
+  /** 1 手を実行して生ログに書く。stage を持たない手（通常クローンの LFS 確認）は step を null にする。 */
+  const exec = async (step: CloneStep | null, body: () => Promise<GitExit>): Promise<StepRun> => {
     if (step !== null) {
       tracker.beginStep(step);
       emit(true);
     }
-    const startedAt = now();
+    ended.length = 0;
     try {
       const exit = await body();
-      record(cwd, args, exit.code, exit.elapsedMs, exit.stderr);
+      for (const end of ended) writeLog(end, end.stderr);
       if (step !== null) tracker.endStep(step, 'done');
       return { ok: true, exit };
     } catch (err) {
@@ -174,9 +184,8 @@ export async function runClone(
       const mapped = toMappedError(err);
       // git 自身の stderr にも URL が出ることがある（認証エラー等）。ヒント判定・生ログ・
       // 呼び出し元に返す failures にまで伝わる値なので、ここで一度だけ伏せておく
-      // （record() 側でも重ねて伏せるが、redactUrl は冪等なので実害は無い）
       const stderr = cancelled ? '' : redactUrl(mapped.detail ?? mapped.message);
-      record(cwd, args, mapped.exitCode ?? -1, now() - startedAt, cancelled ? '（利用者が中止）' : stderr);
+      for (const end of ended) writeLog(end, cancelled ? CANCELLED_NOTE : stderr);
       if (step !== null) tracker.endStep(step, cancelled ? 'cancelled' : 'failed');
       return { ok: false, cancelled, notFound: err instanceof GitNotFoundError, stderr };
     } finally {
@@ -199,20 +208,16 @@ export async function runClone(
   const shallow = req.mode !== 'normal';
 
   // ---- #37 クローン
-  const cloned = await exec(
-    'clone',
-    req.parentDir,
-    ['clone', ...(shallow ? ['--depth', '1'] : []), req.url],
-    () =>
-      cloneRepository(
-        ctxAt(req.parentDir),
-        { url: req.url, directory: target, shallow, skipLfsSmudge: req.mode === 'large' },
-        onLine,
-      ),
+  const cloned = await exec('clone', () =>
+    cloneRepository(
+      ctxAt(req.parentDir),
+      { url: req.url, directory: target, shallow, skipLfsSmudge: req.mode === 'large' },
+      onLine,
+    ),
   );
   if (!cloned.ok) {
     const later = laterSteps('clone', req.mode);
-    if (!cloned.cancelled && /Clone succeeded, but checkout failed/i.test(cloned.stderr)) {
+    if (!cloned.cancelled && classifyGitFailure(cloned.stderr).includes('checkout-failed-after-clone')) {
       // 履歴は取れている。書き出しを直す手順を案内し、残りの手順は止める（タブは開く）
       for (const step of later) tracker.endStep(step, 'skipped');
       return finish('partial', false, cloneHints(cloned.stderr, hintCtx), []);
@@ -235,7 +240,7 @@ export async function runClone(
   if (req.mode !== 'large') {
     const warnings: CloneHint[] = [];
     if (usesLfs) {
-      const lfsCheck = await exec(null, req.parentDir, ['lfs', 'version'], async () => {
+      const lfsCheck = await exec(null, async () => {
         const lfs = await getLfsVersion(ctxAt(req.parentDir));
         if (lfs.version === null) warnings.push(lfsMissingHint());
         return lfs.exit;
@@ -259,7 +264,7 @@ export async function runClone(
   }
   // クロージャの中で書き換えるので、let ではなく入れ物にする（制御フロー解析で false に固定されないように）
   const lfs = { available: false };
-  const check = await exec('lfs-check', req.parentDir, ['lfs', 'version'], async () => {
+  const check = await exec('lfs-check', async () => {
     const found = await getLfsVersion(ctxAt(req.parentDir));
     lfs.available = found.version !== null;
     return found.exit;
@@ -279,7 +284,7 @@ export async function runClone(
     if (isAborted()) {
       return cancelRest(['lfs-pull', 'config', 'unshallow'], [LFS_PULL_COMMAND, CONFIG_COMMAND, UNSHALLOW_COMMAND]);
     }
-    const pulled = await exec('lfs-pull', target, ['lfs', 'pull'], () => lfsPull(ctxAt(target), onLine));
+    const pulled = await exec('lfs-pull', () => lfsPull(ctxAt(target), onLine));
     if (!pulled.ok) {
       if (pulled.cancelled) return cancelRest(['config', 'unshallow'], [LFS_PULL_COMMAND, CONFIG_COMMAND, UNSHALLOW_COMMAND]);
       // LFS の失敗は履歴の取得とは独立。残りの手順は続ける
@@ -289,12 +294,7 @@ export async function runClone(
   }
 
   if (isAborted()) return cancelRest(['config', 'unshallow'], [CONFIG_COMMAND, UNSHALLOW_COMMAND]);
-  const configured = await exec(
-    'config',
-    target,
-    ['config', 'remote.origin.fetch', FETCH_ALL_BRANCHES_REFSPEC],
-    () => setFetchAllBranches(ctxAt(target)),
-  );
+  const configured = await exec('config', () => setFetchAllBranches(ctxAt(target)));
   if (!configured.ok) {
     if (configured.cancelled) return cancelRest(['unshallow'], [CONFIG_COMMAND, UNSHALLOW_COMMAND]);
     failures.push(configured.stderr);
@@ -311,9 +311,7 @@ export async function runClone(
       emit(true);
     } else {
       if (isAborted()) return cancelRest(['unshallow'], [UNSHALLOW_COMMAND]);
-      const unshallowed = await exec('unshallow', target, ['fetch', '--unshallow', 'origin'], () =>
-        fetchUnshallow(ctxAt(target), onLine),
-      );
+      const unshallowed = await exec('unshallow', () => fetchUnshallow(ctxAt(target), onLine));
       if (!unshallowed.ok) {
         if (unshallowed.cancelled) return cancelRest([], [UNSHALLOW_COMMAND]);
         failures.push(unshallowed.stderr);

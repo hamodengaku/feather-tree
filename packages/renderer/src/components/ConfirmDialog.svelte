@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
+  import Modal from './Modal.svelte';
 
-  const pending = $derived(app.pendingConfirmation);
+  const pending = $derived(shell.pendingConfirmation);
 </script>
 
 <!--
@@ -9,55 +10,38 @@
   そのまま表示するだけ（docs/00-decisions.md 決定 16）。
 -->
 {#if pending !== null}
-  <div class="backdrop" role="presentation" onclick={() => app.cancelConfirmation()}></div>
-  <div class="dialog" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+  <Modal
+    role="alertdialog"
+    labelledby="confirm-title"
+    describedby="confirm-message"
+    onbackdrop={() => shell.cancelConfirmation()}
+  >
     <h2 id="confirm-title">{pending.confirmation.title}</h2>
     <p id="confirm-message">{pending.confirmation.message}</p>
     {#if !pending.confirmation.recoverable}
       <p class="warn">この操作は取り消せません。</p>
     {/if}
     <div class="actions">
-      <button onclick={() => app.cancelConfirmation()}>キャンセル</button>
+      <button onclick={() => shell.cancelConfirmation()}>キャンセル</button>
       {#if pending.secondary}
         {@const secondary = pending.secondary}
         <button
           onclick={() => {
             secondary.onClick();
-            app.cancelConfirmation();
+            shell.cancelConfirmation();
           }}
         >
           {secondary.label}
         </button>
       {/if}
-      <button class="danger" onclick={() => void app.acceptConfirmation()}>
+      <button class="danger" onclick={() => void shell.acceptConfirmation()}>
         {pending.confirmation.confirmLabel}
       </button>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--app-layer-modal-backdrop);
-    background: rgb(0 0 0 / 45%);
-  }
-
-  .dialog {
-    position: fixed;
-    z-index: var(--app-layer-modal);
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    width: min(440px, 90vw);
-    padding: 18px 20px;
-    background: var(--app-bg-surface);
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
-  }
-
   h2 {
     margin: 0 0 10px;
     font-size: 15px;

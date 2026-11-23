@@ -1,7 +1,8 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import { folderNameFromUrl, joinPreview, parentOf } from '../lib/cloneForm.js';
+  import Modal from './Modal.svelte';
 
   let url = $state('');
   let parentDir = $state('');
@@ -47,8 +48,8 @@
    * 確認ダイアログとの行き来では cloneDialogOpen が変わらないので、入力は残る。
    */
   $effect(() => {
-    if (!app.cloneDialogOpen) return;
-    const root = untrack(() => app.sessions.find((s) => s.id === app.activeId)?.root ?? null);
+    if (!shell.cloneDialogOpen) return;
+    const root = untrack(() => shell.sessions.find((s) => s.id === shell.activeId)?.root ?? null);
     url = '';
     parentDir = root === null ? '' : parentOf(root);
     shallow = false;
@@ -61,7 +62,7 @@
 
   /** 鍵を選ぶだけ（この時点では保存しない。保存はクローンが成功してから main が行う）。 */
   async function pickKey(): Promise<void> {
-    const picked = await app.pickSshKeyPath();
+    const picked = await shell.pickSshKeyPath();
     if (picked !== null) sshKeyPath = picked;
   }
 
@@ -81,13 +82,13 @@
   }
 
   async function browse(): Promise<void> {
-    const picked = await app.pickCloneDirectory();
+    const picked = await shell.pickCloneDirectory();
     if (picked !== null) parentDir = picked;
   }
 
   const preview = $derived(joinPreview(parentDir, name));
   const canSubmit = $derived(
-    !app.busy && url.trim().length > 0 && parentDir.trim().length > 0 && name.trim().length > 0,
+    !shell.busy && url.trim().length > 0 && parentDir.trim().length > 0 && name.trim().length > 0,
   );
 
   /** 「決定」。ここでは git を動かさず、最終確認（CloneConfirmDialog）へ進む。 */
@@ -96,7 +97,7 @@
     if (!canSubmit) return;
     const mode = large ? 'large' : shallow ? 'shallow' : 'normal';
     const key = sshKeyPath.trim();
-    app.confirmClone({
+    shell.confirmClone({
       url: url.trim(),
       parentDir: parentDir.trim(),
       name: name.trim(),
@@ -107,13 +108,12 @@
 </script>
 
 <!--
-  「リポジトリを開く」のポップアップから開く（対応表 #37 の入力）。見た目は OptionsDialog と同じ作り。
+  「リポジトリを開く」のポップアップから開く（対応表 #37 の入力）。器（幕・板・影）は OptionsDialog と同じく Modal。
   「決定」で最終確認（CloneConfirmDialog）へ進み、実行と進捗表示はそちらが受け持つ。
   確認を出している間はこちらを隠す（入力内容はこのコンポーネントの状態として残るので、戻れば元どおり）。
 -->
-{#if app.cloneDialogOpen && app.cloneConfirm === null}
-  <div class="backdrop" role="presentation" onclick={() => app.closeCloneDialog()}></div>
-  <div class="dialog" role="dialog" aria-labelledby="clone-title">
+{#if shell.cloneDialogOpen && shell.cloneConfirm === null}
+  <Modal labelledby="clone-title" onbackdrop={() => shell.closeCloneDialog()}>
     <h2 id="clone-title">リポジトリをクローン</h2>
     <form onsubmit={submit}>
       <label class="field">
@@ -202,35 +202,14 @@
       {/if}
 
       <div class="actions">
-        <button type="button" onclick={() => app.closeCloneDialog()}>キャンセル</button>
+        <button type="button" onclick={() => shell.closeCloneDialog()}>キャンセル</button>
         <button type="submit" disabled={!canSubmit}>決定</button>
       </div>
     </form>
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--app-layer-modal-backdrop);
-    background: rgb(0 0 0 / 45%);
-  }
-
-  .dialog {
-    position: fixed;
-    z-index: var(--app-layer-modal);
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    width: min(440px, 90vw);
-    padding: 18px 20px;
-    background: var(--app-bg-surface);
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
-  }
-
   h2 {
     margin: 0 0 14px;
     font-size: 15px;

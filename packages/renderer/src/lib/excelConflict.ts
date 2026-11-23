@@ -1,14 +1,14 @@
 /*
  * Excel 差分モードのコンフリクト（決定 34）の、画面側の補助。**純関数だけ。**
  *
- * 採り方の規則（優先順位・ブロック・両方を採用・書き込み後の行の並び）は @feathertree/conflict-plan にあり、
+ * 採り方の規則（優先順位・ブロック・両方を採用・書き込み後の行の並び）は @feathertree/domain にあり、
  * 書き込み（core）と同じものを使う。ここにあるのは、シートの概要からその規則を作ることと、選んだ範囲の扱いだけ。
  *
  * 決めるべき所と相手側を採れない所は、main がシートの概要（ExcelSheetSummaryDto.conflict）に載せてくる。
  * ここで数える「未決定」「採れない所に相手側」は画面の案内のため。書き込んでよいかは main がやり直す。
  */
 
-import { SheetRules, TargetIndex, type ChoiceMaps } from '@feathertree/conflict-plan';
+import { SheetRules, TargetIndex, type ChoiceMaps } from '@feathertree/domain';
 import type { ExcelSheetSummaryDto } from '@feathertree/ipc';
 
 /** シートの採り方の規則。セル単位で採れない（概要に conflict が無い）なら null。 */

@@ -9,10 +9,13 @@
    * **保存されるのは一覧に出ているものすべて**（`git stash push --include-untracked`）。
    * ステージの有無は関係なく、ignore されていない未追跡ファイルも入る。
    */
-  import { app } from '../lib/appState.svelte.js';
+  import { describeStashMessageRejection, validateStashMessage } from '@feathertree/domain';
+  import { shell } from '../state/index.js';
+
+  const repo = $derived(shell.repo);
 
   /** 退避される件数。一覧（#2）に出ているもの＝ stash に入るもの。 */
-  const totalCount = $derived(app.summary?.counts.total ?? 0);
+  const totalCount = $derived(repo.tree.summary?.counts.total ?? 0);
 
   /**
    * 保存できない理由。ボタンを灰色にするだけでは何が足りないか分からないので、
@@ -20,14 +23,16 @@
    */
   const blockedReason = $derived.by(() => {
     if (totalCount === 0) return '退避する変更がありません。';
-    if (app.stashMessage.trim().length === 0) return 'メッセージを入力してください。';
-    return null;
+    const checked = validateStashMessage(repo.stash.message);
+    if (checked.ok) return null;
+    // 空のときは入力欄向けの短い文言。それ以外は main が断るときと同じ文言
+    return checked.reason === 'empty' ? 'メッセージを入力してください。' : describeStashMessageRejection(checked.reason);
   });
 </script>
 
 <section class="stash-save">
   <textarea
-    bind:value={app.stashMessage}
+    bind:value={repo.stash.message}
     placeholder="stash のメッセージ（後で一覧から探す手がかりになります）"
     rows="4"
     spellcheck="false"
@@ -39,7 +44,7 @@
 
   <div class="actions">
     <span class="reason">{blockedReason ?? ''}</span>
-    <button disabled={!app.canSaveStash} onclick={() => void app.saveStash()}>すべて stash に保存</button>
+    <button disabled={!repo.stash.canSave} onclick={() => void repo.stash.save()}>すべて stash に保存</button>
   </div>
 </section>
 

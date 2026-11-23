@@ -7,12 +7,16 @@
    * 行き先は畳んだままでも下の 1 行（summary）に必ず出る。
    * 強制プッシュ（#26）はここに無い。確認ダイアログを伴うので別物として足すこと。
    *
-   * 失敗してもダイアログは閉じない（エラーは App.svelte のエラー帯に出る）。
+   * 失敗してもダイアログは閉じない（失敗は実行ログパネルの「エラー」タブに出る）。
    * 条件を変えてすぐ試し直せるほうが、閉じて開き直すより早い。CreateBranchDialog と同じ方針。
    */
   import { untrack } from 'svelte';
+  import { preferredRemote, upstreamRemoteOf } from '@feathertree/domain';
   import type { BranchDto } from '@feathertree/ipc';
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
+  import Modal from './Modal.svelte';
+
+  const repo = $derived(shell.repo);
 
   let branch = $state('');
   let remote = $state('');
@@ -20,14 +24,16 @@
   /** 「リモートと上流」の折り畳み。開くたびに畳んだ状態へ戻す。 */
   let detailsOpen = $state(false);
 
-  const locals = $derived(app.branches.filter((b) => !b.isRemote));
+  const locals = $derived(repo.refs.branches.filter((b) => !b.isRemote));
   const selected = $derived(locals.find((b) => b.shortName === branch) ?? null);
 
-  /** 上流「origin/main」からリモート名だけを取り出す。 */
+  /**
+   * 上流「origin/main」からリモート名だけを取り出す。
+   * 規則は「コミット&プッシュ」と同じもの（@feathertree/domain）を使う——リモート名は `/` を含められるので、
+   * 最初の `/` で切らずに既知のリモート名と突き合わせる。
+   */
   function remoteOf(upstream: string | null): string | null {
-    if (upstream === null) return null;
-    const slash = upstream.indexOf('/');
-    return slash === -1 ? null : upstream.slice(0, slash);
+    return upstreamRemoteOf(upstream, repo.refs.remotes);
   }
 
   /** 今選んでいるリモートが、そのブランチの上流と一致しているか。 */
@@ -42,7 +48,7 @@
   );
 
   const canSubmit = $derived(
-    !app.busy && selected !== null && remote.length > 0 && !nothingToPush,
+    !shell.busy && selected !== null && remote.length > 0 && !nothingToPush,
   );
 
   /** 今の選択で何が起きるかの 1 行。押す前に結果が読めるようにする。 */
@@ -68,14 +74,14 @@
 
   /**
    * ブランチを選び直したら、行き先もそのブランチの上流に合わせ直す。
-   * 上流が無ければ先頭のリモートへ向け、上流の設定にチェックを入れておく
+   * 上流が無ければ既定のリモート（origin があれば origin、無ければ先頭）へ向け、上流の設定にチェックを入れておく
    * （git の push.autoSetupRemote と同じ既定。外すこともできる）。
    */
   function alignTo(shortName: string): void {
     branch = shortName;
     const found = locals.find((b) => b.shortName === shortName) ?? null;
     const upstream = remoteOf(found?.upstream ?? null);
-    remote = upstream ?? app.remotes[0] ?? '';
+    remote = upstream ?? preferredRemote(repo.refs.remotes) ?? '';
     setUpstream = upstream === null;
   }
 
@@ -85,9 +91,9 @@
    * （CreateBranchDialog と同じ）。
    */
   $effect(() => {
-    if (!app.pushDialogOpen) return;
-    const current = untrack(() => app.currentBranch);
-    const fallback = untrack(() => app.branches).find((b) => !b.isRemote)?.shortName ?? '';
+    if (!shell.pushDialogOpen) return;
+    const current = untrack(() => repo.refs.currentBranch);
+    const fallback = untrack(() => repo.refs.branches).find((b) => !b.isRemote)?.shortName ?? '';
     untrack(() => alignTo(current ?? fallback));
     detailsOpen = false;
   });
@@ -98,15 +104,12 @@
   async function submit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (!canSubmit || selected === null) return;
-    await app.push(remote, selected.shortName, setUpstream && !upstreamLocked, () =>
-      app.closePushDialog(),
-    );
+    if (await repo.refs.push(remote, selected.shortName, setUpstream && !upstreamLocked)) shell.closePushDialog();
   }
 </script>
 
-{#if app.pushDialogOpen}
-  <div class="backdrop" role="presentation" onclick={() => app.closePushDialog()}></div>
-  <div class="dialog" role="dialog" aria-labelledby="push-title">
+{#if shell.pushDialogOpen}
+  <Modal labelledby="push-title" onbackdrop={() => shell.closePushDialog()}>
     <h2 id="push-title">プッシュ</h2>
     <form onsubmit={submit}>
       <label class="field">
@@ -137,7 +140,7 @@
           <label class="field">
             <span>リモート</span>
             <select bind:value={remote}>
-              {#each app.remotes as name (name)}
+              {#each repo.refs.remotes as name (name)}
                 <option value={name}>{name}</option>
               {/each}
             </select>
@@ -153,35 +156,14 @@
       <p class="summary" class:blocked={nothingToPush}>{summary}</p>
 
       <div class="actions">
-        <button type="button" onclick={() => app.closePushDialog()}>キャンセル</button>
+        <button type="button" onclick={() => shell.closePushDialog()}>キャンセル</button>
         <button type="submit" disabled={!canSubmit}>プッシュ</button>
       </div>
     </form>
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--app-layer-modal-backdrop);
-    background: rgb(0 0 0 / 45%);
-  }
-
-  .dialog {
-    position: fixed;
-    z-index: var(--app-layer-modal);
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    width: min(440px, 90vw);
-    padding: 18px 20px;
-    background: var(--app-bg-surface);
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
-  }
-
   h2 {
     margin: 0 0 14px;
     font-size: 15px;

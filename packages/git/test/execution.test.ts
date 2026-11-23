@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { GitCancelledError, GitNotFoundError, commit, getGitVersion, getLog, getStatus, runGitText } from '../src/index.js';
 import { READ_PREFIX } from '../src/index.js';
-import { commitAll, createFixture, GIT_PATH, type Fixture } from './fixture.js';
+import { commitAll, createRepo, GIT_PATH, type TestRepo } from '@feathertree/testkit';
 
 describe('プロセス実行 (execution 層)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -15,7 +15,7 @@ describe('プロセス実行 (execution 層)', () => {
   });
 
   it('git のバージョンを取得する', async () => {
-    const v = await getGitVersion(GIT_PATH, fx.dir);
+    const v = await getGitVersion({ gitPath: GIT_PATH, cwd: fx.dir });
     expect(v.raw).toContain('git version');
     expect(v.major).toBeGreaterThanOrEqual(2);
     // --pathspec-from-file は 2.25 以降

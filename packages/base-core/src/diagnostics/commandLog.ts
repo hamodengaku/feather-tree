@@ -3,9 +3,22 @@ export interface CommandLogEntry {
   /** ISO 8601。 */
   readonly at: string;
   readonly cwd: string;
-  /** 実行した引数の完全な列。伏せない。 */
+  /**
+   * 実行した引数の完全な列（前置オプションを含む、実際に渡したものそのもの）。
+   * 伏せるのは URL の資格情報だけ（アプリが記録する前に伏せる）。
+   */
   readonly args: readonly string[];
+  /**
+   * 短い見出し（`['stash', 'push']` など）。実行中の表示や一覧の見出しに使う。
+   * 無ければ args を見出しとして使う（見出しを持たない記録。git ではない作業など）。
+   */
+  readonly label?: readonly string[];
   readonly exitCode: number;
+  /**
+   * 終了コードは 0 でないが、失敗ではない（「一致なし」のように、0 でない終了コードで答えを返すコマンドがある）。
+   * 表示側は、これが真のものを失敗として見せない。
+   */
+  readonly benign?: boolean;
   readonly elapsedMs: number;
   /** 失敗時のみ。 */
   readonly stderr?: string;

@@ -1,9 +1,11 @@
 /*
  * CSV のコンフリクト（決定 34）。**バイト列のまま扱う純関数だけ。**
  *
- *   - `splitCsvConflict` … 作業ツリーのマーカー（`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`）を解いて、
- *     自分側・相手側の 2 つの CSV を作る。マーカーの外は git の 3-way マージの結果なので両側で同じになり、
- *     比べたときに違いとして出るのは**本当に衝突した所だけ**になる
+ *   - `splitCsvConflict` … 作業ツリーのマーカーを解いて、自分側・相手側の 2 つの CSV を作る。
+ *     マーカーの外は git の 3-way マージの結果なので両側で同じになり、
+ *     比べたときに違いとして出るのは**本当に衝突した所だけ**になる。
+ *     **マーカーの走査はここでしない。** 走査の実装は git 層の 1 か所（`scanConflictMarkers`）だけで、
+ *     core がその結果（`CsvMarkerScan`）を渡す（このパッケージは他のパッケージを参照できない）
  *   - `csvRecordSpans` … レコードと欄の**元のバイト範囲**（引用符込み）を取る
  *   - `composeCsv` … 行ごとの採り方から、採用した結果のバイト列を組む
  *
@@ -12,8 +14,7 @@
  * UTF-8 の多バイト文字にも Shift_JIS の 2 バイト目（0x40 以上）にも現れないので、バイトのまま切り貼りすれば
  * 文字を壊さない。UTF-16 は記号が 2 バイトになるので扱わない（`unsupported`）。
  *
- * 記号の読み方は `csvRecords`（csv.ts）・`parseConflictMarkers`（git 層の conflict.ts）と同じにしてある。
- * ここがずれると、画面に出したセルと書き戻す欄が食い違う。
+ * 区切りの読み方は `csvRecords`（csv.ts）と同じにしてある。ここがずれると、画面に出したセルと書き戻す欄が食い違う。
  */
 
 import type { CsvEncoding } from './csv.js';
@@ -22,7 +23,22 @@ const LF = 0x0a;
 const CR = 0x0d;
 const COMMA = 0x2c;
 const QUOTE = 0x22;
-const SPACE = 0x20;
+
+/**
+ * マーカーの走査の結果（git 層の `ConflictScan` と同じ形の一部）。行番号はブロックが 1 始まり、
+ * `lineStarts` は 0 始まりの行の頭のバイト位置で、最後に終端として `bytes.length` が 1 つ足してある。
+ */
+export interface CsvMarkerScan {
+  readonly lineStarts: ArrayLike<number>;
+  readonly lineCount: number;
+  readonly blocks: readonly {
+    readonly startLine: number;
+    readonly baseLine: number | null;
+    readonly separatorLine: number;
+    readonly endLine: number;
+  }[];
+  readonly malformed: boolean;
+}
 
 export type CsvConflictSplit =
   | {
@@ -43,40 +59,6 @@ function isUtf16(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff));
 }
 
-/** 行の範囲（LF を含む）と、CR・LF を除いた本文の終わり。 */
-interface LineSpan {
-  readonly start: number;
-  /** 本文の終わり（CR LF / LF を含まない）。 */
-  readonly bodyEnd: number;
-  /** 次の行の頭（LF の直後。最後の行に LF が無ければ末尾）。 */
-  readonly end: number;
-}
-
-function splitLineSpans(bytes: Uint8Array): LineSpan[] {
-  const out: LineSpan[] = [];
-  let start = 0;
-  while (start < bytes.length) {
-    const nl = bytes.indexOf(LF, start);
-    if (nl < 0) {
-      out.push({ start, bodyEnd: bytes.length, end: bytes.length });
-      break;
-    }
-    const bodyEnd = nl > start && bytes[nl - 1] === CR ? nl - 1 : nl;
-    out.push({ start, bodyEnd, end: nl + 1 });
-    start = nl + 1;
-  }
-  return out;
-}
-
-/** 7 文字の記号のあと、行末か空白（ラベル）が続くか。git 層の `( .*)?$` と同じ（8 文字目が同じ記号なら違う）。 */
-function isMarker(bytes: Uint8Array, line: LineSpan, symbol: number, labelled: boolean): boolean {
-  const length = line.bodyEnd - line.start;
-  if (length < 7) return false;
-  for (let k = 0; k < 7; k += 1) if (bytes[line.start + k] !== symbol) return false;
-  if (length === 7) return true;
-  return labelled && bytes[line.start + 7] === SPACE;
-}
-
 /**
  * 作業ツリーのマーカーを解いて、自分側・相手側の CSV を作る。
  *
@@ -84,73 +66,55 @@ function isMarker(bytes: Uint8Array, line: LineSpan, symbol: number, labelled: b
  * 改行なしに終わっていれば、組んだ結果も改行なしで終える（`resolveConflictBlock` と同じ。
  * 採用で改行が 1 つ増えると、git の diff に「\ No newline at end of file」の出入りとして出る）。
  */
-export function splitCsvConflict(bytes: Uint8Array): CsvConflictSplit {
+export function splitCsvConflict(bytes: Uint8Array, scan: CsvMarkerScan): CsvConflictSplit {
   if (isUtf16(bytes)) return { kind: 'unsupported' };
-  const lines = splitLineSpans(bytes);
-  const ours: LineSpan[] = [];
-  const theirs: LineSpan[] = [];
-  let blocks = 0;
-  let endsInsideMarker = false;
+  if (scan.malformed) return { kind: 'malformed' };
+  if (scan.blocks.length === 0) return { kind: 'none' };
 
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i] as LineSpan;
-    if (!isMarker(bytes, line, 0x3c /* < */, true)) {
-      ours.push(line);
-      theirs.push(line);
-      i += 1;
-      continue;
-    }
-    let base = -1;
-    let separator = -1;
-    let end = -1;
-    let j = i + 1;
-    for (; j < lines.length; j += 1) {
-      const body = lines[j] as LineSpan;
-      if (isMarker(bytes, body, 0x3c, true)) return { kind: 'malformed' };
-      if (separator < 0 && base < 0 && isMarker(bytes, body, 0x7c /* | */, true)) {
-        base = j;
-        continue;
-      }
-      if (separator < 0) {
-        if (isMarker(bytes, body, 0x3d /* = */, false)) separator = j;
-        continue;
-      }
-      if (isMarker(bytes, body, 0x3e /* > */, true)) {
-        end = j;
-        break;
-      }
-    }
-    if (separator < 0 || end < 0) return { kind: 'malformed' };
-    for (let k = i + 1; k < (base >= 0 ? base : separator); k += 1) ours.push(lines[k] as LineSpan);
-    for (let k = separator + 1; k < end; k += 1) theirs.push(lines[k] as LineSpan);
-    blocks += 1;
-    endsInsideMarker = end === lines.length - 1 && (lines[end] as LineSpan).end === (lines[end] as LineSpan).bodyEnd;
-    i = end + 1;
+  /** 0 始まりの行 [from, to) のバイト範囲（終端記号を含む）。 */
+  const range = (from: number, to: number): readonly [number, number] => [
+    scan.lineStarts[from] ?? bytes.length,
+    scan.lineStarts[to] ?? bytes.length,
+  ];
+  const ours: (readonly [number, number])[] = [];
+  const theirs: (readonly [number, number])[] = [];
+  let next = 0;
+  for (const block of scan.blocks) {
+    // マーカーの外（git の 3-way マージの結果）は両側に入れる
+    const outside = range(next, block.startLine - 1);
+    ours.push(outside);
+    theirs.push(outside);
+    ours.push(range(block.startLine, (block.baseLine ?? block.separatorLine) - 1));
+    theirs.push(range(block.separatorLine, block.endLine - 1));
+    next = block.endLine;
   }
-  if (blocks === 0) return { kind: 'none' };
+  const rest = range(next, scan.lineCount);
+  ours.push(rest);
+  theirs.push(rest);
+
+  // 最後の `>>>>>>>` の行がファイルの終わりで、改行が無い
+  const last = scan.blocks[scan.blocks.length - 1];
+  const endsInsideMarker = last !== undefined && last.endLine === scan.lineCount && bytes[bytes.length - 1] !== LF;
   return {
     kind: 'split',
-    ours: joinSpans(bytes, ours, endsInsideMarker),
-    theirs: joinSpans(bytes, theirs, endsInsideMarker),
-    blocks,
+    ours: joinRanges(bytes, ours, endsInsideMarker),
+    theirs: joinRanges(bytes, theirs, endsInsideMarker),
+    blocks: scan.blocks.length,
   };
 }
 
-function joinSpans(bytes: Uint8Array, spans: readonly LineSpan[], stripLastNewline: boolean): Uint8Array {
+function joinRanges(bytes: Uint8Array, ranges: readonly (readonly [number, number])[], stripLastNewline: boolean): Uint8Array {
   let total = 0;
-  for (const s of spans) total += s.end - s.start;
+  for (const [from, to] of ranges) total += to - from;
   const out = new Uint8Array(total);
   let at = 0;
-  for (const s of spans) {
-    out.set(bytes.subarray(s.start, s.end), at);
-    at += s.end - s.start;
+  for (const [from, to] of ranges) {
+    out.set(bytes.subarray(from, to), at);
+    at += to - from;
   }
-  if (!stripLastNewline) return out;
-  const last = spans[spans.length - 1];
-  if (last === undefined) return out;
+  if (!stripLastNewline || total === 0 || out[total - 1] !== LF) return out;
   // 最後の行の改行（CR LF / LF）だけを落とす
-  return out.subarray(0, total - (last.end - last.bodyEnd));
+  return out.subarray(0, total - (total >= 2 && out[total - 2] === CR ? 2 : 1));
 }
 
 /** 1 レコードの元のバイト範囲。 */

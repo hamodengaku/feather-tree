@@ -20,10 +20,12 @@ import {
   type BlobText,
   canBuildPatch,
   type FileDiff,
+  hasConflictMarkers,
+  looksBinary,
   type PatchRefusal,
   readBlobText,
   readWorktreeText,
-  revisionSpec,
+  scanConflictMarkers,
   type StatusSnapshot,
 } from '@feathertree/git';
 import {
@@ -47,7 +49,9 @@ import {
   verifyAlignment,
 } from '@feathertree/unity';
 import type { GitContext } from '@feathertree/git';
-import { contentHash } from './contentHash.js';
+import { conflictToken } from './conflict/identity.js';
+import type { OverwriteCheck, WorktreeMatch } from './conflict/overwrite.js';
+import { readConflictWorktree, type ConflictWorktree } from './conflict/worktree.js';
 
 /** Unity モードが解釈できるファイル。1 か所で決める（増やすときはここだけ）。 */
 const UNITY_EXTENSIONS = ['.prefab', '.unity'] as const;
@@ -75,15 +79,18 @@ export type UnityRefusal = PatchRefusal | 'alignment' | 'no-diff' | 'conflict';
 export interface UnityConflict {
   readonly ours: 'present' | 'absent';
   readonly theirs: 'present' | 'absent';
-  /** 作業ツリーに `<<<<<<<` が残っているか（まだ解消されていない印）。作業ツリーが無ければ false。 */
+  /** 作業ツリーにマーカーが残っているか（まだ解消されていない印）。作業ツリーが無ければ false。 */
   readonly worktreeHasMarkers: boolean;
   /**
-   * 作業ツリーの中身が何と同じか。書き出しで上書きしてよいかの判断に使う
-   * （`neither` は手で編集した可能性があるので確認を挟む）。
+   * 作業ツリーの中身が何と同じか。書き出しで上書きしてよいかの判断に使う（conflict/overwrite.ts。
+   * `neither` / `unknown` は手で編集した可能性があるので、前回の自分の書き出しでなければ確認を挟む）。
    */
-  readonly worktree: 'ours' | 'theirs' | 'markers' | 'neither' | 'absent';
-  /** 作ったときの作業ツリーの指紋（sha1）。書き出しの直前に読み直して照合する。無ければ null。 */
-  readonly fingerprint: string | null;
+  readonly worktree: WorktreeMatch;
+  /**
+   * 作ったときの作業ツリーの指紋（バイト列の sha1。conflict/worktree.ts）。書き出しの直前に読み直して照合する。
+   * 無ければ `absent`、読めなければ `unknown`。
+   */
+  readonly fingerprint: string;
   /**
    * GameObject 単位の解消の計画。両側とも YAML で読めたときだけ非 null
    * （片側で削除された・バイナリなら、このモードでは解消できない）。
@@ -96,8 +103,8 @@ export interface UnityConflict {
 export interface UnityView {
   readonly path: string;
   readonly staged: boolean;
-  /** 作ったときの status の世代。これが進んだら作り直す。 */
-  readonly statusSeq: number;
+  /** 作ったときの作業ツリーの世代（status を取り直しても、作業ツリーへ書いても進む）。これが進んだら作り直す。 */
+  readonly worktreeRev: number;
   readonly format: UnityFormat;
   readonly nodes: readonly MergedNode[];
   readonly stageable: boolean;
@@ -127,13 +134,16 @@ export function isUnityPath(path: string): boolean {
 
 /** ビューを組み立てるのに要るものだけ。`RepositorySession` がこれを満たす。 */
 export interface UnityViewSource {
-  readonly statusSeq: number;
+  readonly worktreeRev: number;
   /** 未マージかどうかを見るための status のスナップショット（git は打たない）。 */
   readonly snapshot: StatusSnapshot | null;
   context(signal?: AbortSignal): GitContext;
   getDiffForPatch(path: string, staged: boolean, signal?: AbortSignal): Promise<FileDiff | null>;
-  /** 実行ログに載せるための包み。ここを通らない git があると「実行ログに出ない git」ができてしまう。 */
-  track<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
+  /**
+   * git ではない作業（作業ツリーの直接読み）を実行ログに載せる包み。git の実行は文脈（context）の観測の口が
+   * 記録するので、ここには通さない（通すと二重に載る）。
+   */
+  activity<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
 }
 
 export async function buildUnityView(
@@ -143,8 +153,8 @@ export async function buildUnityView(
   signal?: AbortSignal,
   resolveGuid?: GuidResolver,
 ): Promise<UnityView> {
-  const statusSeq = source.statusSeq;
-  const base = { path, staged, statusSeq, conflict: null, oldFile: null, newFile: null, lineIndex: null } as const;
+  const worktreeRev = source.worktreeRev;
+  const base = { path, staged, worktreeRev, conflict: null, oldFile: null, newFile: null, lineIndex: null } as const;
 
   if (!isUnityPath(path)) {
     return { ...base, format: 'not-prefab', nodes: [], stageable: false, refusal: null };
@@ -155,17 +165,15 @@ export async function buildUnityView(
   // 未マージは status の「変更」側にしか出ない（staged 側の一覧には載らない）
   const entry = source.snapshot?.entries.find((e) => e.path === path);
   if (!staged && entry?.kind === 'unmerged') {
-    return buildConflictView(source, ctx, path, statusSeq, resolveGuid);
+    return buildConflictView(source, ctx, path, worktreeRev, resolveGuid, signal);
   }
 
   // 未ステージ: 旧 = index の blob / 新 = 作業ツリー（git 0 プロセス）
   // ステージ済み: 旧 = HEAD の blob / 新 = index の blob
-  const oldBlob = await source.track(['show', path], () =>
-    readBlobText(ctx, staged ? 'HEAD' : 'index', path),
-  );
+  const oldBlob = await readBlobText(ctx, staged ? 'HEAD' : 'index', path);
   const newBlob = staged
-    ? await source.track(['show', path], () => readBlobText(ctx, 'index', path))
-    : await source.track(['read-worktree', path], () => readWorktreeText(ctx, path));
+    ? await readBlobText(ctx, 'index', path)
+    : await source.activity(['read-worktree', path], () => readWorktreeText(ctx, path));
 
   if (isBinary(oldBlob) || isBinary(newBlob)) {
     return { ...base, format: 'binary', nodes: [], stageable: false, refusal: 'binary' };
@@ -258,31 +266,33 @@ export function selectionForNode(view: UnityView, nodeId: string): readonly Hunk
  * 未マージのビュー。旧 = 自分側（`:2:`）、新 = 相手側（`:3:`）。
  *
  * - stage 0 が無いので `:<path>` は読めない（読むと「無い」に倒れ、全ノードが追加に見える）
- * - 作業ツリーはマーカー入りで YAML として読めない。マーカーの有無を見るためだけに読む
+ * - 作業ツリーはマーカー入りで YAML として読めない。マーカーの有無と指紋（書き出しの直前の照合）のためだけに読む
  * - `git diff` は結合 diff（`diff --cc`）で座標が取れないので打たない（ステージ不可）
  */
 async function buildConflictView(
   source: UnityViewSource,
   ctx: GitContext,
   path: string,
-  statusSeq: number,
+  worktreeRev: number,
   resolveGuid: GuidResolver | undefined,
+  signal: AbortSignal | undefined,
 ): Promise<UnityView> {
-  const oursBlob = await source.track(['show', revisionSpec('ours') + path], () => readBlobText(ctx, 'ours', path));
-  const theirsBlob = await source.track(['show', revisionSpec('theirs') + path], () => readBlobText(ctx, 'theirs', path));
-  const worktree = await source.track(['read-worktree', path], () => readWorktreeText(ctx, path));
+  const oursBlob = await readBlobText(ctx, 'ours', path);
+  const theirsBlob = await readBlobText(ctx, 'theirs', path);
+  // 作業ツリーは共通の読み方で（指紋は書き出しの直前の照合と同じ作り方になる）
+  const worktree = await readConflictWorktree(source, path, 'read-worktree', { signal });
 
-  const worktreeText = worktree?.text ?? null;
-  const markers = worktreeText !== null && hasConflictMarker(worktreeText);
+  // マーカーの走査は git 層の 1 か所。ここは結果を見るだけ
+  const markers = worktree.bytes !== null && !looksBinary(worktree.bytes) && hasConflictMarkers(scanConflictMarkers(worktree.bytes));
   const shape = {
     ours: oursBlob === null ? 'absent' : 'present',
     theirs: theirsBlob === null ? 'absent' : 'present',
     worktreeHasMarkers: markers,
     worktree: worktreeState(worktree, markers, oursBlob, theirsBlob),
-    fingerprint: worktree === null ? null : contentHash(worktreeText ?? ''),
+    fingerprint: worktree.fingerprint,
   } as const;
   const unresolved: UnityConflict = { ...shape, plan: null, baseFile: null };
-  const base = { path, staged: false, statusSeq, lineIndex: null, stageable: false } as const;
+  const base = { path, staged: false, worktreeRev, lineIndex: null, stageable: false } as const;
 
   if (isBinary(oursBlob) || isBinary(theirsBlob)) {
     return { ...base, conflict: unresolved, format: 'binary', nodes: [], refusal: 'binary', oldFile: null, newFile: null };
@@ -301,7 +311,7 @@ async function buildConflictView(
   if (oursBlob === null || theirsBlob === null) {
     return { ...base, conflict: unresolved, format: 'yaml', nodes, refusal: 'conflict', oldFile, newFile };
   }
-  const baseBlob = await source.track(['show', revisionSpec('base') + path], () => readBlobText(ctx, 'base', path));
+  const baseBlob = await readBlobText(ctx, 'base', path);
   const baseText = baseBlob?.text ?? null;
   // 祖先が読めない（バイナリ・YAML でない）なら、祖先は無いものとして全部を衝突に倒す（取り違えるより安全）
   const baseFile = baseText !== null && isUnityYaml(baseText) ? parseUnityFile(baseText) : null;
@@ -319,32 +329,34 @@ async function buildConflictView(
 
 /**
  * 未マージビューの合言葉。renderer はこれを書き出しの要求に添え、main は今のキャッシュと照合する。
- * status の世代と作業ツリーの指紋の組なので、どちらが動いても別物になる。
+ * 作業ツリーの世代と指紋の組なので、どちらが動いても別物になる。
  */
 export function unityConflictToken(view: UnityView): string {
-  return String(view.statusSeq) + ':' + (view.conflict?.fingerprint ?? '-');
+  // 段は読み直して照合しない（段が動けば status を取り直すので、作業ツリーの世代が進む）。conflict/identity.ts
+  return conflictToken(String(view.worktreeRev), { worktree: view.conflict?.fingerprint ?? '-', stages: null });
 }
 
+/** 上書きの確認の材料（段の方式。conflict/overwrite.ts）。未マージでなければ null。 */
+export function unityOverwriteCheck(view: UnityView): OverwriteCheck | null {
+  const conflict = view.conflict;
+  if (conflict === null) return null;
+  return { path: view.path, worktree: conflict.worktree, fingerprint: conflict.fingerprint };
+}
 
 function worktreeState(
-  worktree: BlobText | null,
+  worktree: ConflictWorktree,
   markers: boolean,
   ours: BlobText | null,
   theirs: BlobText | null,
-): UnityConflict['worktree'] {
-  if (worktree === null) return 'absent';
+): WorktreeMatch {
+  if (worktree.state === 'absent') return 'absent';
+  if (worktree.bytes === null) return 'unknown';
   if (markers) return 'markers';
-  if (worktree.text !== null && worktree.text === ours?.text) return 'ours';
-  if (worktree.text !== null && worktree.text === theirs?.text) return 'theirs';
+  // 段は #48 で文字列として読んでいるので、同じ読み方で比べる（バイナリは文字列にしない）
+  const text = looksBinary(worktree.bytes) ? null : worktree.bytes.toString('utf8');
+  if (text !== null && text === ours?.text) return 'ours';
+  if (text !== null && text === theirs?.text) return 'theirs';
   return 'neither';
-}
-
-/**
- * 行頭の `<<<<<<< `（ちょうど 7 文字）があるか。docs/02 の規則（7 文字固定）に揃える。
- * 100MB のシーンを行に割らないよう、正規表現 1 本で見る。
- */
-function hasConflictMarker(text: string): boolean {
-  return /^<{7}(?!<)/m.test(text);
 }
 
 function isBinary(blob: BlobText | null): boolean {

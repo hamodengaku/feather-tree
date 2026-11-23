@@ -1,5 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { readJsonFile, writeJsonFile } from './jsonFile.js';
 
 /**
  * JSON 設定ファイルの読み書き。
@@ -33,13 +32,8 @@ export class SettingsStore<T> {
   }
 
   async load(): Promise<T> {
-    try {
-      const text = await readFile(this.#filePath, 'utf8');
-      this.#current = this.#normalize(JSON.parse(text));
-    } catch {
-      // 未作成・壊れた JSON はどちらも既定値で続行する
-      this.#current = this.#normalize(undefined);
-    }
+    // 未作成・壊れた JSON はどちらも undefined で返り、既定値で続行する
+    this.#current = this.#normalize(await readJsonFile(this.#filePath));
     this.#loaded = true;
     return this.#current;
   }
@@ -52,10 +46,7 @@ export class SettingsStore<T> {
   }
 
   async #persist(): Promise<void> {
-    await mkdir(dirname(this.#filePath), { recursive: true });
-    // 書き込み途中で壊れないよう一時ファイル経由で差し替える
-    const tmp = `${this.#filePath}.tmp`;
-    await writeFile(tmp, JSON.stringify(this.#current, null, 2), 'utf8');
-    await rename(tmp, this.#filePath);
+    // 書き込み途中で壊れないよう一時ファイル経由で差し替える（jsonFile.ts）
+    await writeJsonFile(this.#filePath, this.#current);
   }
 }

@@ -1,89 +1,63 @@
 <script lang="ts">
+  import { localBranchNameOf } from '@feathertree/domain';
   import type { BranchDto } from '@feathertree/ipc';
-  import { app } from '../lib/appState.svelte.js';
-  import PaneSplitter from '../components/PaneSplitter.svelte';
+  import { shell } from '../state/index.js';
+  import SplitPane from '../components/SplitPane.svelte';
+  import { layoutSize } from '../lib/paneSize.svelte.js';
   import FileContextMenu from '../components/FileContextMenu.svelte';
   import VirtualBranchList from '../components/VirtualBranchList.svelte';
-  import {
-    buildBranchTree,
-    isRepeatClick,
-    planCurrentBranchSeed,
-    toExpandedSet,
-    withCollapsed,
-    withExpanded,
-  } from '../lib/branchTree.js';
+  import { buildBranchTree, isRepeatClick, toExpandedSet, withCollapsed, withExpanded } from '../lib/branchTree.js';
   import type { BranchFolderRow, BranchScope, BranchTreeRow } from '../lib/branchTree.js';
 
-  let liveLocalHeight = $state<number | null>(null);
-  const storedLocalHeight = $derived(liveLocalHeight ?? app.settings?.branchLocalHeight ?? 180);
-
-  function commitLocalHeight(next: number): void {
-    liveLocalHeight = null;
-    void app.setBranchLocalHeight(next);
-  }
+  const repo = $derived(shell.repo);
 
   /** ドラッグの上限。リモート側に最低 40px は残す。 */
   let listsHeight = $state(0);
   const maxLocalHeight = $derived(Math.max(80, listsHeight - 40));
 
   /**
-   * 実際に grid-template-rows に入れる高さ。
+   * 「ローカル」セクションの高さ。最小は寸法の表（80）、最大はリスト全体の高さから決める。
+   *
+   * 見せる高さ（grid-template-rows に入れる値）は保存値をそのまま使わない。
    * 保存値は 80..4000 でしか丸めていないので、ウィンドウが低い状態で起動すると
    * リモート側の行が 0 まで潰れてしまう。高さを測れているときだけ上限で抑える
    * （測る前の 1 フレーム目に 80px へ潰れないよう、0 のときは保存値をそのまま使う）。
    */
-  const localHeight = $derived(
-    listsHeight === 0 ? storedLocalHeight : Math.min(storedLocalHeight, maxLocalHeight),
-  );
+  const localSize = layoutSize(shell, 'branchLocalHeight', {
+    read: (saved) => (listsHeight === 0 ? saved : Math.min(saved, maxLocalHeight)),
+    max: () => maxLocalHeight,
+  });
+  const localHeight = $derived(localSize.value);
 
   // ブランチ一覧は status とは別に保持する（更新ボタンとタブの切り替わりで取り直す）。
   // 削除・名前変更は Phase 6 の残り。
-  const locals = $derived(app.branches.filter((b) => !b.isRemote));
-  const remotes = $derived(app.branches.filter((b) => b.isRemote));
+  const locals = $derived(repo.refs.branches.filter((b) => !b.isRemote));
+  const remotes = $derived(repo.refs.branches.filter((b) => b.isRemote));
 
   /** 展開中のフォルダ（リポジトリごとに保存されている。既定は全折りたたみ）。 */
-  const expanded = $derived(toExpandedSet(app.branchExpanded));
+  const expanded = $derived(toExpandedSet(repo.refs.branchExpanded));
   const localRows = $derived(buildBranchTree(locals, expanded, 'local'));
   const remoteRows = $derived(buildBranchTree(remotes, expanded, 'remote'));
 
-  /**
-   * 現在のブランチへの経路だけは自動で開く。判断そのものは純関数
-   * （lib/branchTree.ts の planCurrentBranchSeed）に置いてあり、ここはその適用だけ。
-   *
-   * 「リポジトリ × ブランチ」の組ごとに一度きりなので、ユーザーが畳み直したものを
-   * 開き直すことはない（次にそのブランチへ切り替えるまで畳んだまま）。
-   *
-   * **この記録はコンポーネントの生存期間に結びついている。** 作り直されれば空に戻り、
-   * 畳んだフォルダが開き直される。App.svelte が `<BranchPane />` を表示モードの分岐の
-   * 外に置いているのはそのため（両枝に書くとモード切替のたびに作り直される）。
+  /*
+   * 現在のブランチへの経路を自動で開くのは状態層（state/refs.svelte.ts の `RefsStore`）。
+   * 「タブ × ブランチ」の組ごとに一度きりで、その記録もタブの状態が持つので、
+   * このペインが破棄されて作り直されても、利用者が畳み直したフォルダを開き直さない。
    */
-  const seeded: string[] = [];
-  $effect(() => {
-    const decision = planCurrentBranchSeed({
-      sessionId: app.activeId,
-      branch: app.currentBranch,
-      settingsReady: app.settings !== null,
-      expanded: app.branchExpanded,
-      seeded,
-    });
-    if (decision.mark === null) return;
-    seeded.push(decision.mark);
-    if (decision.expanded !== null) saveExpanded(decision.expanded);
-  });
 
   /**
    * 展開状態の保存。**reject は必ず受ける。**
    * `void` で捨てると unhandled rejection になり、失敗が誰にも見えないまま消える
    * （保存に失敗しても表示は続けられるので、ここでは握って次の更新に任せる。
-   *   利用者向けの通知は appState 側が出す）。
+   *   利用者向けの通知は状態層（`RefsStore.setBranchExpanded`）が出す）。
    */
   function saveExpanded(paths: readonly string[]): void {
-    app.setBranchExpanded(paths).catch(() => undefined);
+    repo.refs.setBranchExpanded(paths).catch(() => undefined);
   }
 
   /** 開くときは通過するすべての前置きを、畳むときは子孫までまとめて扱う。 */
   function toggleFolder(scope: BranchScope, row: BranchFolderRow): void {
-    const current = app.branchExpanded;
+    const current = repo.refs.branchExpanded;
     saveExpanded(
       row.expanded
         ? withCollapsed(current, scope, row.path)
@@ -112,7 +86,7 @@
    * 一覧側の isHead は古いままになるため。
    */
   function isCurrent(branch: BranchDto): boolean {
-    return !branch.isRemote && branch.shortName === app.currentBranch;
+    return !branch.isRemote && branch.shortName === repo.refs.currentBranch;
   }
 
   /**
@@ -124,19 +98,17 @@
    * ときに行き先が曖昧になる）。
    */
   async function handleSwitch(branch: BranchDto): Promise<void> {
-    if (app.busy || localNameOf(branch) === app.currentBranch) return;
-    await app.switchBranch(branch.shortName);
+    if (shell.busy || localNameOf(branch) === repo.refs.currentBranch) return;
+    await repo.refs.switchBranch(branch.shortName);
   }
 
   /**
    * その行に移ったときに居ることになるローカルブランチ名。
-   * リモート行は git が `--track` で付ける名前と同じ決め方（リモート名を 1 段落とす）。
    * 既にそこに居るならダブルクリックを捨てる（git を無駄に動かさない）ために使う。
+   * 決め方は main のブランチ切替と同じ規則（@feathertree/domain）。
    */
   function localNameOf(branch: BranchDto): string {
-    if (!branch.isRemote) return branch.shortName;
-    const slash = branch.shortName.indexOf('/');
-    return slash === -1 ? branch.shortName : branch.shortName.slice(slash + 1);
+    return localBranchNameOf(branch, repo.refs.remotes);
   }
 
   /**
@@ -154,7 +126,7 @@
   }
 
   /** 作成の起点が定まらない状態（detached HEAD など）では「＋」を押させない。 */
-  const canCreateBranch = $derived(app.currentBranch !== null);
+  const canCreateBranch = $derived(repo.refs.currentBranch !== null);
 </script>
 
 {#snippet tracking(branch: BranchDto)}
@@ -227,15 +199,7 @@
       <VirtualBranchList rows={remoteRows} row={remoteRow} />
     </section>
 
-    <PaneSplitter
-      axis="y"
-      value={localHeight}
-      min={80}
-      max={maxLocalHeight}
-      invert
-      onchange={(h) => (liveLocalHeight = h)}
-      oncommit={commitLocalHeight}
-    />
+    <SplitPane size={localSize} invert />
 
     <section class="list">
       <div class="list-header">
@@ -244,7 +208,7 @@
           class="new-branch-btn"
           title="新しいブランチを作成"
           disabled={!canCreateBranch}
-          onclick={() => app.openCreateBranch()}
+          onclick={() => shell.openCreateBranch()}
         >
           ＋
         </button>
@@ -263,12 +227,12 @@
     actions={[
       {
         label: menu.branch.shortName + " をマージ",
-        onclick: () => void app.mergeBranch(menu.branch.shortName),
+        onclick: () => void repo.refs.mergeBranch(menu.branch.shortName),
       },
       {
         label: 'このブランチを削除',
         danger: true,
-        onclick: () => void app.deleteBranch(menu.branch.shortName),
+        onclick: () => void repo.refs.deleteBranch(menu.branch.shortName),
       },
     ]}
   />

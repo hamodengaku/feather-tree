@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SETTINGS, buildSshCommand, gitSshEnv, sshKeyFor } from '../src/index.js';
+import { DEFAULT_SETTINGS, buildSshCommand, gitSshEnv, sshKeyFor, withRepositorySettings } from '../src/index.js';
 
 /*
  * GIT_SSH_COMMAND の引用規則（決定 13 の追記）。
@@ -63,13 +63,11 @@ describe.runIf(WIN)('GIT_SSH_COMMAND の組み立て', () => {
 });
 
 describe.runIf(WIN)('リポジトリごとの鍵', () => {
-  const settings = {
-    ...DEFAULT_SETTINGS,
-    sshKeyPaths: {
-      'D:\\work\\alpha': 'C:\\keys\\alpha_ed25519',
-      'D:\\work\\beta': 'C:\\keys\\beta_ed25519',
-    },
-  };
+  const settings = withRepositorySettings(
+    withRepositorySettings(DEFAULT_SETTINGS, 'D:\\work\\alpha', { sshKeyPath: 'C:\\keys\\alpha_ed25519' }),
+    'D:\\work\\beta',
+    { sshKeyPath: 'C:\\keys\\beta_ed25519' },
+  );
 
   it('登録のあるリポジトリはその鍵を返す', () => {
     expect(sshKeyFor(settings, 'D:\\work\\alpha')).toBe('C:\\keys\\alpha_ed25519');
@@ -127,7 +125,7 @@ describe.runIf(!WIN)('GIT_SSH_COMMAND の組み立て（POSIX のパス）', () 
   });
 
   it('gitSshEnv は鍵があれば GIT_SSH_COMMAND だけを返し、無ければ空を返す', () => {
-    const settings = { ...DEFAULT_SETTINGS, sshKeyPaths: { '/work/alpha': '/keys/alpha_ed25519' } };
+    const settings = withRepositorySettings(DEFAULT_SETTINGS, '/work/alpha', { sshKeyPath: '/keys/alpha_ed25519' });
     expect(gitSshEnv(POSIX_SSH, sshKeyFor(settings, '/work/alpha'))).toEqual({
       GIT_SSH_COMMAND: "'/usr/bin/ssh' -i '/keys/alpha_ed25519' -o IdentitiesOnly=yes",
     });

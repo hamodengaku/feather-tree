@@ -9,13 +9,18 @@
    * どちらのタブも、開いただけでは git を増やさない。
    * ファイル一覧（#21）はコミットを選んだ時点で 1 回取ってあり、diff は行を選んだときだけ取る。
    */
-  import type { CommitFileChangeDto } from '@feathertree/ipc';
-  import { app } from '../lib/appState.svelte.js';
-  import PaneSplitter from '../components/PaneSplitter.svelte';
+  import { shell } from '../state/index.js';
+  import { layoutSize } from '../lib/paneSize.svelte.js';
+  import { formatDateTimeWithSeconds } from '../lib/format.js';
+  import { changeLabel, changeStatusClass } from '../lib/changeFile.js';
   import FileContextMenu from '../components/FileContextMenu.svelte';
-  import ReadonlyDiffView from '../components/ReadonlyDiffView.svelte';
+  import ChangeSetPane from '../components/ChangeSetPane.svelte';
 
-  const commit = $derived(app.commits.find((c) => c.oid === app.selectedCommit) ?? null);
+  const repo = $derived(shell.repo);
+  /** 選んだコミットの変更ファイルと diff（state/changeSet.svelte.ts。stash の詳細と同じ形）。 */
+  const detail = $derived(repo.log.detail);
+
+  const commit = $derived(repo.log.commits.find((c) => c.oid === repo.log.selectedCommit) ?? null);
   const isMerge = $derived((commit?.parents.length ?? 0) > 1);
 
   /**
@@ -23,26 +28,13 @@
    * 複数親の diff を出さない）。エラーではないので、そうと分かる文言を出す。
    * docs/02-git-command-map.md の #21 / #36 の注記。
    */
-  const mergeEmpty = $derived(isMerge && app.commitFiles.length === 0 && !app.commitFilesLoading);
+  const mergeEmpty = $derived(isMerge && detail.files.length === 0 && !detail.filesLoading);
+  const MERGE_EMPTY_TEXT = 'マージコミットのため変更ファイルはありません（git の既定）。';
 
-  let liveFileWidth = $state<number | null>(null);
-  const fileWidth = $derived(liveFileWidth ?? app.settings?.commitFileListWidth ?? 260);
+  const fileSize = layoutSize(shell, 'commitFileListWidth');
 
-  function dateText(iso: string): string {
-    const at = new Date(iso);
-    if (Number.isNaN(at.getTime())) return iso;
-    const p2 = (n: number): string => String(n).padStart(2, '0');
-    return `${String(at.getFullYear())}-${p2(at.getMonth() + 1)}-${p2(at.getDate())} ${p2(at.getHours())}:${p2(at.getMinutes())}:${p2(at.getSeconds())}`;
-  }
-
-  /** 状態文字の 1 文字目で色を分ける。R100 のようなスコア付きも先頭だけ見ればよい。 */
-  function statusClass(status: string): string {
-    const head = status.charAt(0).toUpperCase();
-    if (head === 'A') return 'added';
-    if (head === 'D') return 'removed';
-    if (head === 'R' || head === 'C') return 'moved';
-    return 'modified';
-  }
+  /** コミットの日時（ローカル時刻の YYYY-MM-DD HH:MM:SS。読めなければ受け取った文字列のまま）。 */
+  const dateText = formatDateTimeWithSeconds;
 
   /** 右クリックしたファイル。メニューはコピー 2 種だけ（コミット時点のファイルは作業ツリーに無いこともあるので、開く系は出さない）。 */
   let contextMenu = $state<{ x: number; y: number; path: string } | null>(null);
@@ -51,27 +43,23 @@
     event.preventDefault();
     contextMenu = { x: event.clientX, y: event.clientY, path };
   }
-
-  function labelOf(file: CommitFileChangeDto): string {
-    return file.origPath === null ? file.path : `${file.origPath} → ${file.path}`;
-  }
 </script>
 
 <div class="pane commit-detail-pane">
   <div class="tabs" role="tablist">
     <button
       role="tab"
-      class:active={app.commitDetailTab === 'info'}
-      aria-selected={app.commitDetailTab === 'info'}
-      onclick={() => (app.commitDetailTab = 'info')}
+      class:active={repo.log.detailTab === 'info'}
+      aria-selected={repo.log.detailTab === 'info'}
+      onclick={() => (repo.log.detailTab = 'info')}
     >
       コミット情報
     </button>
     <button
       role="tab"
-      class:active={app.commitDetailTab === 'changes'}
-      aria-selected={app.commitDetailTab === 'changes'}
-      onclick={() => (app.commitDetailTab = 'changes')}
+      class:active={repo.log.detailTab === 'changes'}
+      aria-selected={repo.log.detailTab === 'changes'}
+      onclick={() => (repo.log.detailTab = 'changes')}
     >
       変更
     </button>
@@ -82,7 +70,7 @@
 
   {#if commit === null}
     <p class="empty">コミットを選択すると詳細を表示します。</p>
-  {:else if app.commitDetailTab === 'info'}
+  {:else if repo.log.detailTab === 'info'}
     <div class="info">
       <h3>{commit.subject}</h3>
       {#if commit.body.length > 0}
@@ -115,85 +103,41 @@
 
       <h4>
         変更ファイル
-        {#if app.commitFiles.length > 0}<span class="count">{app.commitFiles.length} 件</span>{/if}
+        {#if detail.files.length > 0}<span class="count">{detail.files.length} 件</span>{/if}
       </h4>
-      {#if app.commitFilesLoading}
+      {#if detail.filesLoading}
         <p class="empty">読み込み中…</p>
       {:else if mergeEmpty}
-        <p class="empty">マージコミットのため変更ファイルはありません（git の既定）。</p>
-      {:else if app.commitFiles.length === 0}
+        <p class="empty">{MERGE_EMPTY_TEXT}</p>
+      {:else if detail.files.length === 0}
         <p class="empty">変更ファイルはありません。</p>
       {:else}
         <ul class="files">
-          {#each app.commitFiles as file (file.path)}
+          {#each detail.files as file (file.path)}
             <li oncontextmenu={(event) => openMenu(event, file.path)}>
-              <span class="status {statusClass(file.status)}">{file.status}</span>
-              <span class="path">{labelOf(file)}</span>
+              <span class="status {changeStatusClass(file.status)}">{file.status}</span>
+              <span class="path">{changeLabel(file)}</span>
             </li>
           {/each}
         </ul>
       {/if}
     </div>
   {:else}
-    <!-- 「変更」タブ。左＝ファイルリスト、右＝その diff -->
-    <div class="changes" style:grid-template-columns="{fileWidth}px 6px minmax(200px, 1fr)">
-      <div class="file-list">
-        {#if app.commitFilesLoading}
-          <p class="empty">読み込み中…</p>
-        {:else if mergeEmpty}
-          <p class="empty">マージコミットのため変更ファイルはありません（git の既定）。</p>
-        {:else if app.commitFiles.length === 0}
-          <p class="empty">変更ファイルはありません。</p>
-        {:else}
-          <div role="listbox" aria-label="変更ファイル">
-            {#each app.commitFiles as file (file.path)}
-              <div
-                class="file-row"
-                class:selected={file.path === app.selectedCommitPath}
-                role="option"
-                aria-selected={file.path === app.selectedCommitPath}
-                tabindex="-1"
-                title={labelOf(file)}
-                onclick={() => void app.selectCommitPath(file.path)}
-                oncontextmenu={(event) => openMenu(event, file.path)}
-                onkeydown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    void app.selectCommitPath(file.path);
-                  }
-                }}
-              >
-                <span class="status {statusClass(file.status)}">{file.status}</span>
-                <span class="path">{labelOf(file)}</span>
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </div>
-
-      <PaneSplitter
-        value={fileWidth}
-        min={120}
-        max={1200}
-        onchange={(w) => (liveFileWidth = w)}
-        oncommit={(w) => {
-          liveFileWidth = null;
-          void app.setCommitFileListWidth(w);
-        }}
-      />
-
-      <div class="diff-side">
-        <ReadonlyDiffView
-          diff={app.commitDiff}
-          loading={app.commitDiffLoading}
-          scrollSlot={'commit:' + (app.activeId ?? '')}
-          scrollKey={app.selectedCommitPath === null ? '' : (app.selectedCommit ?? '') + ':' + app.selectedCommitPath}
-          emptyText={app.selectedCommitPath === null
-            ? 'ファイルを選択すると差分を表示します。'
-            : '差分はありません。'}
-        />
-      </div>
-    </div>
+    <!-- 「変更」タブ。左＝ファイルリスト、右＝その diff（stash の詳細と同じ部品） -->
+    <ChangeSetPane
+      files={detail.files}
+      filesLoading={detail.filesLoading}
+      filesEmptyText={mergeEmpty ? MERGE_EMPTY_TEXT : undefined}
+      listLabel="変更ファイル"
+      selectedPath={detail.selectedPath}
+      onselect={(path) => void detail.selectPath(path)}
+      oncontextmenu={openMenu}
+      diff={detail.diff}
+      diffLoading={detail.diffLoading}
+      size={fileSize}
+      scrollSlot={'commit:' + (shell.activeId ?? '')}
+      subjectKey={repo.log.selectedCommit ?? ''}
+    />
   {/if}
 </div>
 
@@ -204,8 +148,8 @@
     y={menu.y}
     onclose={() => (contextMenu = null)}
     actions={[
-      { label: 'ファイル名をコピー', onclick: () => void app.copyPath(menu.path, 'name') },
-      { label: 'フルパスをコピー', onclick: () => void app.copyPath(menu.path, 'full') },
+      { label: 'ファイル名をコピー', onclick: () => void repo.tree.copyPath(menu.path, 'name') },
+      { label: 'フルパスをコピー', onclick: () => void repo.tree.copyPath(menu.path, 'full') },
     ]}
   />
 {/if}
@@ -342,31 +286,14 @@
     list-style: none;
   }
 
-  .files li,
-  .file-row {
+  /* 「変更」タブの一覧（components/ChangeSetPane.svelte の行）と同じ高さ・余白にそろえてある */
+  .files li {
     display: flex;
     align-items: center;
     gap: var(--app-metric-gap);
     height: var(--app-metric-row-height);
     padding: 0 8px;
     white-space: nowrap;
-  }
-
-  .file-row {
-    cursor: default;
-  }
-
-  .file-row:hover {
-    background: var(--app-bg-hover);
-  }
-
-  .file-row.selected {
-    background: var(--app-bg-selected);
-  }
-
-  .file-row:focus-visible {
-    outline: 1px solid var(--app-accent);
-    outline-offset: -1px;
   }
 
   .status {
@@ -396,27 +323,5 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  .changes {
-    flex: 1 1 auto;
-    display: grid;
-    min-height: 0;
-  }
-
-  .file-list {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    overflow: auto;
-    border-right: 1px solid var(--app-border-subtle);
-  }
-
-  .diff-side {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
   }
 </style>

@@ -1,22 +1,24 @@
 <script lang="ts">
-  import { app } from '../lib/appState.svelte.js';
-  import PaneSplitter from './PaneSplitter.svelte';
+  import { shell } from '../state/index.js';
+  import { formatClock } from '../lib/format.js';
+  import SplitPane from './SplitPane.svelte';
+  import { layoutSize } from '../lib/paneSize.svelte.js';
 
-  let liveHeight = $state<number | null>(null);
-  const height = $derived(liveHeight ?? app.settings?.commandLogHeight ?? 220);
-  const entries = $derived(app.visibleCommandLog);
+  const heightSize = layoutSize(shell, 'commandLogHeight');
+  const height = $derived(heightSize.value);
+  const entries = $derived(shell.visibleCommandLog);
 
   /**
    * パネルの内容（決定 26 の 2026-09-19 改定）。
    * 「コマンド」＝終わった git の記録、「エラー」＝操作の失敗。
    * 画面下端のエラー帯を廃止して、失敗をここへ集めた。突き合わせて読めるのが利点。
    *
-   * **選択は AppState が持つ**（2026-09-23 改定。以前はこのコンポーネントのローカル状態だった）。
-   * 操作が失敗したときに `#setError` がエラー側へ切り替えてパネルを開くので、
+   * **選択はアプリ全体の状態（`shell`）が持つ**（2026-09-23 改定。以前はこのコンポーネントのローカル状態だった）。
+   * 操作が失敗したときに `shell.report` がエラー側へ切り替えてパネルを開くので、
    * 外から決められる必要がある。ローカルに持つと、自動で開いても必ず「コマンド」から始まり、
    * 肝心の失敗が見えない。
    */
-  const view = $derived(app.commandLogView);
+  const view = $derived(shell.commandLogView);
 
   /**
    * 表示範囲。チェックボックスは「開いているすべてのリポジトリ」で、**既定はオフ**
@@ -25,29 +27,24 @@
    * 以前は「このタブ」＝オンという逆向きの文言だったが、
    * チェックボックスでは「オンにすると範囲が広がる」ほうが読み違えにくい。
    */
-  const thisTabOnly = $derived(app.commandLogScope === 'tab');
+  const thisTabOnly = $derived(shell.commandLogScope === 'tab');
 
   /**
-   * 失敗も表示範囲の対象にする（コマンド側と同じ規則。絞り込みは appState 側に置いてある）。
+   * 失敗も表示範囲の対象にする（コマンド側と同じ規則。絞り込みは状態層の `shell` に置いてある）。
    *
    * **タブに属さない失敗（クローンはセッションが立つ前に走るので sessionId が null）は、
    * チェックを入れたときに出る。** オフのまま探しても見つからないので、
    * 空のときの文言でそのことを案内する。
    */
-  const errors = $derived(app.visibleErrorLog);
+  const errors = $derived(shell.visibleErrorLog);
 
   /** 見出しの件数。タブごとに数えているものが違う。 */
   const count = $derived(view === 'log' ? entries.length : errors.length);
 
-  function commitHeight(next: number): void {
-    liveHeight = null;
-    void app.setCommandLogHeight(next);
-  }
-
   /** 行に出すタブ名。タブに属さない実行・失敗（クローン）は —、閉じたタブは「閉じたタブ」。 */
   function tabName(sessionId: string | null): string {
     if (sessionId === null) return '—';
-    return app.sessions.find((s) => s.id === sessionId)?.displayName ?? '閉じたタブ';
+    return shell.sessions.find((s) => s.id === sessionId)?.displayName ?? '閉じたタブ';
   }
 
   /**
@@ -59,12 +56,9 @@
    * **必ずこれを通すこと。** 以前は実行ログ側が ISO 文字列を `slice(11, 19)` で切り出していて、
    * UTC のまま表示されていた。失敗側はローカル時刻なので、同じパネルの中で時差の分だけ
    * （JST なら 9 時間）ずれ、突き合わせて読むというこのパネルの狙いが成立していなかった。
+   * 整形の本体は lib/format.ts の formatClock（ローカル時刻の HH:MM:SS）。
    */
-  function clock(at: number | string): string {
-    const d = new Date(at);
-    const pad = (n: number): string => String(n).padStart(2, '0');
-    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-  }
+  const clock = formatClock;
 
   /*
    * 空のときの文言。**チェックを入れれば見えるかもしれない**ことを必ず添える。
@@ -73,7 +67,7 @@
   const emptyMessage = $derived(
     !thisTabOnly
       ? 'まだ git を実行していません。'
-      : app.activeId === null
+      : shell.activeId === null
         ? 'タブを開いていません。「開いているすべてのリポジトリ」を選ぶと、クローンなどタブに属さない実行も出ます。'
         : 'このタブではまだ git を実行していません。「開いているすべてのリポジトリ」を選ぶと他のタブの分も出ます。',
   );
@@ -81,7 +75,7 @@
   const emptyErrorMessage = $derived(
     !thisTabOnly
       ? '失敗はまだありません。'
-      : app.activeId === null
+      : shell.activeId === null
         ? 'タブを開いていません。「開いているすべてのリポジトリ」を選ぶと、クローンなどタブに属さない失敗も出ます。'
         : 'このタブではまだ失敗していません。「開いているすべてのリポジトリ」を選ぶと他のタブの分も出ます。',
   );
@@ -93,15 +87,7 @@
   既定はアクティブなタブの実行だけ。「すべて」でタブに属さない実行（クローン）や閉じたタブの分も見る。
   中身は main の追記通知で増えるので、操作の種類によって表示が古いまま残ることはない。
 -->
-<PaneSplitter
-  axis="y"
-  invert
-  value={height}
-  min={120}
-  max={800}
-  onchange={(h) => (liveHeight = h)}
-  oncommit={commitHeight}
-/>
+<SplitPane size={heightSize} invert />
 <div class="panel" style:height={height + 'px'}>
   <header>
     <!-- タイトルは固定。中身の切替はこの下のボタンで示す（2026-09-19 改定） -->
@@ -111,14 +97,14 @@
         type="button"
         class:active={view === 'log'}
         aria-pressed={view === 'log'}
-        onclick={() => (app.commandLogView = 'log')}>コマンド</button
+        onclick={() => (shell.commandLogView = 'log')}>コマンド</button
       >
       <button
         type="button"
         class:active={view === 'errors'}
         class:has-errors={errors.length > 0}
         aria-pressed={view === 'errors'}
-        onclick={() => (app.commandLogView = 'errors')}
+        onclick={() => (shell.commandLogView = 'errors')}
         >エラー{#if errors.length > 0}<span class="badge">{errors.length}</span>{/if}</button
       >
     </div>
@@ -131,16 +117,16 @@
       <input
         type="checkbox"
         checked={!thisTabOnly}
-        onchange={(e) => app.setCommandLogScope(e.currentTarget.checked ? 'all' : 'tab')}
+        onchange={(e) => shell.setCommandLogScope(e.currentTarget.checked ? 'all' : 'tab')}
       />
       開いているすべてのリポジトリ
     </label>
     {#if view === 'errors'}
-      <button type="button" disabled={app.errorLog.length === 0} onclick={() => app.clearErrorLog()}>
+      <button type="button" disabled={shell.errorLog.length === 0} onclick={() => shell.clearErrorLog()}>
         消す
       </button>
     {/if}
-    <button type="button" onclick={() => (app.showCommandLog = false)}>閉じる</button>
+    <button type="button" onclick={() => (shell.showCommandLog = false)}>閉じる</button>
   </header>
   {#if view === 'errors'}
     <!--
@@ -176,7 +162,8 @@
       <table>
         <tbody>
           {#each entries as entry (entry.seq)}
-            <tr class:failed={entry.exitCode !== 0}>
+            <!-- 0 でない終了コードでも、答えの一部であるもの（設定の「一致なし」など）は失敗として見せない -->
+            <tr class:failed={entry.exitCode !== 0 && entry.benign !== true}>
               <!-- ISO 文字列を切り出さない（UTC のまま出てしまう）。clock() でローカル時刻へ -->
               <td class="time">{clock(entry.at)}</td>
               <!-- タブ名は常に出す（「このタブ」の切替で列数が動くと行がずれて読みにくいため） -->

@@ -1,6 +1,5 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { WRITE_PREFIX } from '../execution/gitEnvironment.js';
+import { commandError } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
 import { runGitWithProgress, type GitCommand, type GitExit } from '../execution/spawnGit.js';
 import type { GitContext } from './context.js';
 
@@ -25,21 +24,28 @@ export interface CloneOptions {
   readonly skipLfsSmudge?: boolean;
 }
 
+/**
+ * 見出しには URL が入る（実行ログで「どこからのクローンか」が分かるように）。
+ * 資格情報入りの URL は、記録する側（core の観測の口）が伏せる。
+ */
+const CLONE = gitCommand({
+  rows: [{ id: 37, title: 'リポジトリをクローン', command: '`clone --progress [--depth 1] -- <url> <dir>`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (opts: CloneOptions) => [
+    'clone',
+    '--progress',
+    ...(opts.shallow ? ['--depth', '1'] : []),
+    '--',
+    opts.url,
+    opts.directory,
+  ],
+  label: (opts: CloneOptions) => ['clone', ...(opts.shallow ? ['--depth', '1'] : []), opts.url],
+});
+
 /** #37 の実行内容。引数と環境の組み立てを検査できるように切り出してある。 */
 export function buildCloneCommand(ctx: GitContext, opts: CloneOptions): GitCommand {
-  return commandFor(
-    ctx,
-    [
-      ...WRITE_PREFIX,
-      'clone',
-      '--progress',
-      ...(opts.shallow ? ['--depth', '1'] : []),
-      '--',
-      opts.url,
-      opts.directory,
-    ],
-    opts.skipLfsSmudge === true ? { env: { GIT_LFS_SKIP_SMUDGE: '1' } } : {},
-  );
+  return CLONE.invoke(ctx, [opts], opts.skipLfsSmudge === true ? { env: { GIT_LFS_SKIP_SMUDGE: '1' } } : {});
 }
 
 /**
@@ -54,7 +60,8 @@ export async function cloneRepository(
   opts: CloneOptions,
   onProgress: (line: string) => void,
 ): Promise<GitExit> {
-  const exit = await runGitWithProgress(buildCloneCommand(ctx, opts), onProgress, ctx.signal);
-  if (exit.code !== 0) throw new GitCommandError(['clone'], exit.code, exit.stderr);
+  const cmd = buildCloneCommand(ctx, opts);
+  const exit = await runGitWithProgress(cmd, onProgress, ctx.signal);
+  if (exit.code !== 0) throw commandError(cmd, exit);
   return exit;
 }

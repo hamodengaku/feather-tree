@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -11,7 +11,7 @@ import {
   lfsPull,
   setFetchAllBranches,
 } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, removeDir, type TestRepo } from '@feathertree/testkit';
 
 /*
  * クローン（対応表 #37）。
@@ -20,7 +20,7 @@ import { commitAll, createFixture, type Fixture } from './fixture.js';
  * 2 コミット積んでおき、浅いクローンで 1 件になることを確かめる。
  */
 describe('クローン (対応表 #37)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
   let bare: string;
   /** fx.dir の外に作ったものは fixture の cleanup では消えないので、自分で覚えて消す。 */
   let extras: string[] = [];
@@ -32,12 +32,12 @@ describe('クローン (対応表 #37)', () => {
   }
 
   /** クローンは親フォルダを cwd にして走らせる（リポジトリがまだ無いため）。 */
-  function parentCtx(): Fixture['ctx'] {
+  function parentCtx(): TestRepo['ctx'] {
     return { ...fx.ctx, cwd: join(fx.dir, '..') };
   }
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('a.txt', 'x');
     await commitAll(fx, 'first');
     await fx.write('b.txt', 'y');
@@ -53,8 +53,7 @@ describe('クローン (対応表 #37)', () => {
   afterEach(async () => {
     await fx.cleanup();
     for (const dir of extras) {
-      // rmSync はこの環境でプロセスを即死させる（CLAUDE.md）。非同期版を使う。
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+      await removeDir(dir);
     }
   });
 

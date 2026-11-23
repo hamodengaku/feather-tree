@@ -42,10 +42,11 @@ describe('View の重なり順（--app-layer-*）', () => {
     { rel: 'packages/renderer/src/App.svelte', name: 'App', text: appSvelte },
   ];
 
-  /** 背面を覆うモーダル（backdrop 付き）を持つコンポーネント。 */
-  const modals = components.filter(
-    (c) => c.name !== 'App' && c.text.includes('var(--app-layer-modal-backdrop)'),
-  );
+  /**
+   * 背面を覆うモーダル。幕と重なり順はダイアログの器（Modal.svelte）だけが持つので、
+   * 「器を使っているコンポーネント」がモーダルになる。
+   */
+  const modals = components.filter((c) => c.name !== 'App' && c.name !== 'Modal' && /<Modal[ \n>]/.test(c.text));
 
   /** `{ ... }` の単位で CSS ルールを取り出す（入れ子のない CSS 前提）。 */
   const fixedRulesOf = (text: string): string[] =>
@@ -78,6 +79,12 @@ describe('View の重なり順（--app-layer-*）', () => {
       }
     }
     expect(unknown).toEqual([]);
+  });
+
+  it('幕（モーダルの背面）を持つのは、ダイアログの器だけ', () => {
+    // 手書きの幕が増えると、下の 2 つの検査（置き場所）から漏れる
+    const withBackdrop = components.filter((c) => c.text.includes('var(--app-layer-modal-backdrop)')).map((c) => c.name);
+    expect(withBackdrop).toEqual(['Modal']);
   });
 
   it('モーダルは App.svelte の最上位に置く', () => {

@@ -1,7 +1,8 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { DIFF_EXTRA, READ_PREFIX } from '../execution/gitEnvironment.js';
-import { DIFF_TIMEOUT_MS, runGitText } from '../execution/spawnGit.js';
+import { commandError, runGitChecked } from '../execution/checked.js';
+import { gitCommand, shortOid } from '../execution/descriptor.js';
+import { classifyGitFailure } from '../execution/failure.js';
+import { DIFF_EXTRA } from '../execution/gitEnvironment.js';
+import { runGitText } from '../execution/spawnGit.js';
 import { parseLog, parseNameStatus } from '../parsing/log.js';
 import { parseUnifiedDiff } from '../parsing/diff.js';
 import type { CommitFileChange, CommitSummary, FileDiff } from '../model/types.js';
@@ -19,6 +20,75 @@ export interface LogOptions {
   readonly scope?: 'all' | 'head';
 }
 
+/*
+ * ここの読み取りはいずれも 1 件ぶん（件数で打ち切った履歴・1 コミット・1 ファイル）なので本来は短い。
+ * 壊れた object DB を引いたときに履歴タブが無反応にならないよう上限を置く（区分 `diff`）。
+ */
+
+const LOG = gitCommand({
+  rows: [
+    {
+      id: 20,
+      title: '履歴取得',
+      command: '`log --format=<下記> --max-count=<n> [--skip=<n>] --all` / `log --format=<下記> --max-count=<n> [--skip=<n>] HEAD`',
+    },
+  ],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (options: LogOptions) => [
+    'log',
+    `--format=${LOG_FORMAT}`,
+    `--max-count=${options.maxCount ?? 200}`,
+    ...(options.skip !== undefined && options.skip > 0 ? [`--skip=${options.skip}`] : []),
+    options.scope === 'head' ? 'HEAD' : '--all',
+  ],
+  // コミットが 1 つも無いリポジトリの履歴は「空」であって失敗ではない（getLog が空配列を返す条件と同じ）
+  benign: (exit) => isEmptyHistory(exit.stderr),
+});
+
+const HEAD_MESSAGE = gitCommand({
+  rows: [{ id: 50, title: 'HEAD のメッセージ全文（amend の初期値）', command: '`log -1 --format=%B HEAD`' }],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: () => ['log', '-1', '--format=%B', 'HEAD'],
+  label: () => ['log', '-1'],
+  benign: (exit) => isEmptyHistory(exit.stderr),
+});
+
+const SHOW_FILES = gitCommand({
+  rows: [{ id: 21, title: 'コミット詳細の変更ファイル一覧', command: '`show --name-status -z --format= <sha>`' }],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (oid: string) => ['show', ...DIFF_EXTRA, '--name-status', '-z', '--format=', oid],
+  label: (oid: string) => ['show', shortOid(oid)],
+});
+
+const SHOW_FILE_DIFF = gitCommand({
+  rows: [{ id: 36, title: 'コミット内の 1 ファイルの diff', command: '`show --unified=<n> --format= <sha> -- <path>`' }],
+  kind: 'read',
+  activity: 'view',
+  timeout: 'diff',
+  args: (oid: string, path: string, contextLines: number) => [
+    'show',
+    ...DIFF_EXTRA,
+    `--unified=${contextLines}`,
+    '--format=',
+    oid,
+    '--',
+    path,
+  ],
+  label: (oid: string, path: string) => ['show', shortOid(oid), path],
+});
+
+/** コミットが 1 つも無いリポジトリの log の失敗か（そのときは「空」として扱う）。 */
+function isEmptyHistory(stderr: string): boolean {
+  const reasons = classifyGitFailure(stderr);
+  return reasons.includes('no-commits-yet') || reasons.includes('unknown-revision');
+}
+
 /**
  * 対応表 #20: 履歴取得。
  *
@@ -30,28 +100,13 @@ export interface LogOptions {
  * 件数は必ず `--max-count` で打ち切るので、ref が何百あっても所要時間は件数で決まる。
  */
 export async function getLog(ctx: GitContext, options: LogOptions = {}): Promise<CommitSummary[]> {
-  const args = [
-    ...READ_PREFIX,
-    'log',
-    `--format=${LOG_FORMAT}`,
-    `--max-count=${options.maxCount ?? 200}`,
-  ];
-  if (options.skip !== undefined && options.skip > 0) args.push(`--skip=${options.skip}`);
-  args.push(options.scope === 'head' ? 'HEAD' : '--all');
-
-  const { exit, stdout } = await runGitText(
-    // --max-count で打ち切っているので本来は短い。
-    // 壊れた object DB を引いたときに履歴タブが無反応にならないよう上限を置く。
-    commandFor(ctx, args, { timeoutMs: DIFF_TIMEOUT_MS }),
-    ctx.signal,
-  );
+  const cmd = LOG.invoke(ctx, [options]);
+  const { exit, stdout } = await runGitText(cmd, ctx.signal);
 
   // コミットが 1 つも無いリポジトリでは失敗する。空配列として扱う。
   if (exit.code !== 0) {
-    if (exit.stderr.includes('does not have any commits yet') || exit.stderr.includes('unknown revision')) {
-      return [];
-    }
-    throw new GitCommandError(['log'], exit.code, exit.stderr);
+    if (isEmptyHistory(exit.stderr)) return [];
+    throw commandError(cmd, exit);
   }
 
   return parseLog(stdout);
@@ -63,31 +118,18 @@ export async function getLog(ctx: GitContext, options: LogOptions = {}): Promise
  * コミットが 1 つも無いリポジトリでは null。末尾の改行は落とす。
  */
 export async function getHeadMessage(ctx: GitContext): Promise<string | null> {
-  const { exit, stdout } = await runGitText(
-    commandFor(ctx, [...READ_PREFIX, 'log', '-1', '--format=%B', 'HEAD'], { timeoutMs: DIFF_TIMEOUT_MS }),
-    ctx.signal,
-  );
+  const cmd = HEAD_MESSAGE.invoke(ctx, []);
+  const { exit, stdout } = await runGitText(cmd, ctx.signal);
   if (exit.code !== 0) {
-    if (exit.stderr.includes('does not have any commits yet') || exit.stderr.includes('unknown revision')) {
-      return null;
-    }
-    throw new GitCommandError(['log', '-1'], exit.code, exit.stderr);
+    if (isEmptyHistory(exit.stderr)) return null;
+    throw commandError(cmd, exit);
   }
   return stdout.trimEnd();
 }
 
 /** 対応表 #21: コミットの変更ファイル一覧。 */
 export async function getCommitFiles(ctx: GitContext, oid: string): Promise<CommitFileChange[]> {
-  const { exit, stdout } = await runGitText(
-    commandFor(
-      ctx,
-      [...READ_PREFIX, 'show', ...DIFF_EXTRA, '--name-status', '-z', '--format=', oid],
-      { timeoutMs: DIFF_TIMEOUT_MS },
-    ),
-    ctx.signal,
-  );
-
-  if (exit.code !== 0) throw new GitCommandError(['show', '--name-status'], exit.code, exit.stderr);
+  const { stdout } = await runGitChecked(SHOW_FILES.invoke(ctx, [oid]), ctx.signal);
   return parseNameStatus(stdout);
 }
 
@@ -106,23 +148,10 @@ export async function getCommitFileDiff(
   path: string,
   options: DiffOptions = {},
 ): Promise<FileDiff | null> {
-  const args = [
-    ...READ_PREFIX,
-    'show',
-    ...DIFF_EXTRA,
-    `--unified=${options.contextLines ?? 3}`,
-    '--format=',
-    oid,
-    '--',
-    path,
-  ];
-
-  const { exit, stdout } = await runGitText(
-    commandFor(ctx, args, { timeoutMs: DIFF_TIMEOUT_MS }),
+  const { stdout } = await runGitChecked(
+    SHOW_FILE_DIFF.invoke(ctx, [oid, path, options.contextLines ?? 3]),
     ctx.signal,
   );
-  if (exit.code !== 0) throw new GitCommandError(['show'], exit.code, exit.stderr);
-
   const files = parseUnifiedDiff(
     stdout,
     options.maxLines === undefined ? {} : { maxLines: options.maxLines },

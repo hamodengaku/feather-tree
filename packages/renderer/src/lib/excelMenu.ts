@@ -12,7 +12,7 @@
  * シートが両方を採用できない（行の挿入になる）ときも押せない。
  */
 
-import type { BlockReason, BothOrder, ConflictSide } from '@feathertree/conflict-plan';
+import type { BlockReason, BothOrder, ConflictSide } from '@feathertree/domain';
 import { blockReasonText } from './excelText.js';
 
 export type ConflictMenuCommand =

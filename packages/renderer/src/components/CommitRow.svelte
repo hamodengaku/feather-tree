@@ -7,6 +7,7 @@
    */
   import type { CommitSummaryDto } from '@feathertree/ipc';
   import type { CommitRef, GraphRow } from '../lib/commitGraph.js';
+  import { formatShortDate } from '../lib/format.js';
   import CommitGraphCell from './CommitGraphCell.svelte';
 
   interface Props {
@@ -27,13 +28,7 @@
    * 日付の表示。年が今年なら省く（履歴は直近を見ることが多く、年が並ぶと件名の幅を食う）。
    * 作者日時（authoredAt）を出す。rebase しても「いつ書かれたか」は動かないため。
    */
-  const dateText = $derived.by(() => {
-    const at = new Date(commit.authoredAt);
-    if (Number.isNaN(at.getTime())) return '';
-    const p2 = (n: number): string => String(n).padStart(2, '0');
-    const md = `${p2(at.getMonth() + 1)}-${p2(at.getDate())} ${p2(at.getHours())}:${p2(at.getMinutes())}`;
-    return at.getFullYear() === new Date().getFullYear() ? md : `${String(at.getFullYear())}-${md}`;
-  });
+  const dateText = $derived(formatShortDate(commit.authoredAt));
 
   const isMerge = $derived(commit.parents.length > 1);
 </script>

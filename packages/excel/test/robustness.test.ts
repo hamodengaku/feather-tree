@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildGeometry, buildRowDiff, buildRowPage, cellDetail, compareWorkbooks, openWorkbook } from '../src/index.js';
-import { buildXlsx } from './xlsxBuilder.js';
-import { identityInflater } from './zipBuilder.js';
+import { buildXlsx } from '@feathertree/testkit/xlsx';
+import { identityInflater } from '@feathertree/testkit/xlsx';
 
 /*
  * 壊れた入力で例外を投げないこと（決定 33 / 要件 E7）。

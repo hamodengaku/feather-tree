@@ -6,7 +6,7 @@ import {
   nextSelectionAfterRemoval,
   type SelectionState,
 } from '../src/lib/selection.js';
-import { entry } from './fakeBridge.js';
+import { entry } from './fakeApi.js';
 
 const ENTRIES: (FileEntryDto | undefined)[] = [
   entry('a.txt'),

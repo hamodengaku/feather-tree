@@ -1,12 +1,13 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { GIT_PATH, createRepo, logLabel, removeDir, runGit, tempDirFor, type TestRepo } from '@feathertree/testkit';
+import { READ_PREFIX } from '@feathertree/git';
 import {
   CommandLog,
   DEFAULT_SETTINGS,
+  withRepositorySettings,
   SessionManager,
   displayNameOf,
   locateGit,
@@ -15,24 +16,12 @@ import {
   type CommandStart,
 } from '../src/index.js';
 
-// CLAUDE.md 規約 2: os.tmpdir() は使わずリポジトリ内に閉じる
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-session-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
-
 /**
  * git は / 区切り、Node は OS の区切りを返すので、そのまま比較すると食い違う。
  * resolve() が区切りを揃えるので、あとは大小だけ揃えれば足りる（Windows は大小を区別しない）。
  */
 function samePathish(a: string, b: string): boolean {
   return resolve(a).toLowerCase() === resolve(b).toLowerCase();
-}
-
-function git(cwd: string, args: readonly string[]): Promise<void> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true, stdio: 'ignore' });
-    child.on('error', rej);
-    child.on('close', (code) => (code === 0 ? res() : rej(new Error(`git failed: ${String(code)}`))));
-  });
 }
 
 /*
@@ -52,6 +41,7 @@ const CUSTOM_GIT = WIN ? 'C:/custom/git.exe' : '/custom/git';
 const ON_PATH_DIR = WIN ? 'C:\\onpath' : '/onpath';
 
 describe('RepositorySession / SessionManager', () => {
+  let repo: TestRepo;
   let dir: string;
   let manager: SessionManager;
   let commandLog: CommandLog;
@@ -61,11 +51,8 @@ describe('RepositorySession / SessionManager', () => {
   let ended: string[];
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
+    repo = await createRepo({ suite: 'core-session-tests' });
+    dir = repo.dir;
 
     commandLog = new CommandLog();
     settings = DEFAULT_SETTINGS;
@@ -83,7 +70,7 @@ describe('RepositorySession / SessionManager', () => {
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+    await repo.cleanup();
   });
 
   async function write(rel: string, content: string): Promise<void> {
@@ -106,7 +93,7 @@ describe('RepositorySession / SessionManager', () => {
 
   it('コマンドログにはどのタブの実行かが残り、記録のたびに通知される', async () => {
     const notified: string[] = [];
-    const unsubscribe = commandLog.onAdd((entry) => notified.push(entry.args[0] ?? ''));
+    const unsubscribe = commandLog.onAdd((entry) => notified.push(logLabel(entry)[0] ?? ''));
 
     const session = await manager.open(dir);
 
@@ -119,12 +106,12 @@ describe('RepositorySession / SessionManager', () => {
 
   it('open は status / for-each-ref / remote だけを使う（許可された例外）', async () => {
     await manager.open(dir);
-    const args = commandLog.recent(20).map((e) => e.args[0]);
+    const args = commandLog.recent(20).map((e) => logLabel(e)[0]);
     expect(args.sort()).toEqual(['for-each-ref', 'remote', 'status']);
   });
 
   /*
-   * クローン（対応表 #37〜#41 → #1）。セッションが立つ前なので track() を通らない。
+   * クローン（対応表 #37〜#41 → #1）。セッションが立つ前なのでセッションの文脈を通らない。
    * それでもコマンドログには必ず残す（決定 16 の透明性）。git の失敗・中止は例外にせず結果で返る。
    */
   describe('clone', () => {
@@ -134,12 +121,12 @@ describe('RepositorySession / SessionManager', () => {
 
     beforeEach(async () => {
       await write('a.txt', 'x');
-      await git(dir, ['add', '-A']);
-      await git(dir, ['commit', '-m', 'first']);
+      await runGit(dir, ['add', '-A']);
+      await runGit(dir, ['commit', '-m', 'first']);
       await write('b.txt', 'y');
-      await git(dir, ['add', '-A']);
-      await git(dir, ['commit', '-m', 'second']);
-      await git(dir, ['branch', 'feature']);
+      await runGit(dir, ['add', '-A']);
+      await runGit(dir, ['commit', '-m', 'second']);
+      await runGit(dir, ['branch', 'feature']);
       parentDir = join(dir, 'clones');
       await mkdir(parentDir, { recursive: true });
       snapshots = [];
@@ -160,7 +147,7 @@ describe('RepositorySession / SessionManager', () => {
       expect(displayNameOf(session?.root ?? '')).toBe('copy');
       expect(manager.activeId).toBe(session?.id);
       expect(session?.getStatusSummary().hasSnapshot).toBe(false);
-      const clones = commandLog.recent(20).filter((e) => e.args[0] === 'clone');
+      const clones = commandLog.recent(20).filter((e) => logLabel(e)[0] === 'clone');
       expect(clones).toHaveLength(1);
       expect(clones[0]?.exitCode).toBe(0);
       expect(clones[0]?.cwd).toBe(parentDir);
@@ -192,7 +179,7 @@ describe('RepositorySession / SessionManager', () => {
       expect(outcome.session).toBeNull();
       expect(outcome.hints.length).toBeGreaterThan(0);
       expect(outcome.log).toContain('終了コード');
-      const entry = commandLog.recent(20).find((e) => e.args[0] === 'clone');
+      const entry = commandLog.recent(20).find((e) => logLabel(e)[0] === 'clone');
       expect(entry?.exitCode).not.toBe(0);
       expect(entry?.stderr).toBeDefined();
       expect(manager.list()).toHaveLength(0);
@@ -205,7 +192,7 @@ describe('RepositorySession / SessionManager', () => {
       const order = commandLog
         .recent(20)
         .reverse()
-        .map((e) => e.args.slice(0, 2).join(' '));
+        .map((e) => logLabel(e).slice(0, 2).join(' '));
       const lfsPulled = order.includes('lfs pull');
       expect(order).toEqual([
         'clone --depth',
@@ -222,7 +209,7 @@ describe('RepositorySession / SessionManager', () => {
           .filter((s) => s.group === 'unshallow')
           .every((s) => s.state === 'done' || s.state === 'skipped'),
       ).toBe(true);
-      expect(commandLog.recent(20).find((e) => e.args[0] === 'fetch')?.exitCode).toBe(0);
+      expect(commandLog.recent(20).find((e) => logLabel(e)[0] === 'fetch')?.exitCode).toBe(0);
       await expect(stat(join(parentDir, 'big', '.git', 'shallow'))).rejects.toThrow();
       expect(outcome.followUps).toEqual([]);
     });
@@ -231,7 +218,7 @@ describe('RepositorySession / SessionManager', () => {
       const outcome = await manager.clone({ url: dir, parentDir, name: 'local', mode: 'large' }, record);
 
       expect(outcome.result).toBe('succeeded');
-      expect(commandLog.recent(20).some((e) => e.args[0] === 'fetch')).toBe(false);
+      expect(commandLog.recent(20).some((e) => logLabel(e)[0] === 'fetch')).toBe(false);
       expect(outcome.stages.filter((s) => s.group === 'unshallow').every((s) => s.state === 'skipped')).toBe(true);
     });
 
@@ -284,7 +271,7 @@ describe('RepositorySession / SessionManager', () => {
     expect(session.loaded).toBe(false);
     expect(manager.list()).toHaveLength(1);
     expect(manager.activeId).toBe(session.id);
-    // ルート解決（対応表 #1）は track() を通らないのでコマンドログにも残らない
+    // ルート解決（対応表 #1）は記録しない実行（観測の口を載せない）なのでコマンドログにも残らない
     expect(commandLog.size).toBe(0);
   });
 
@@ -293,7 +280,7 @@ describe('RepositorySession / SessionManager', () => {
 
     await manager.load(session.id);
     expect(session.loaded).toBe(true);
-    expect(commandLog.recent(20).map((e) => e.args[0]).sort()).toEqual([
+    expect(commandLog.recent(20).map((e) => logLabel(e)[0]).sort()).toEqual([
       'for-each-ref',
       'remote',
       'status',
@@ -330,10 +317,14 @@ describe('RepositorySession / SessionManager', () => {
 
   it('スナップショットの世代番号が更新ごとに進む', async () => {
     const session = await manager.open(dir);
-    const seq0 = session.statusSeq;
+    const before = session.revisions;
     await write('b.txt', 'y');
     await manager.requestStatusRefresh(session.id);
-    expect(session.statusSeq).toBeGreaterThan(seq0);
+    expect(session.revisions.status).toBeGreaterThan(before.status);
+    // status を取り直したら、作業ツリーの世代も進む（中身を読んで作ったものを作り直させる）
+    expect(session.revisions.worktree).toBeGreaterThan(before.worktree);
+    // 取り直していない断面は進まない
+    expect(session.revisions.branches).toBe(before.branches);
     expect(session.getStatusSummary().counts.untracked).toBe(1);
   });
 
@@ -354,9 +345,9 @@ describe('RepositorySession / SessionManager', () => {
   it('タブ切替では git を 1 度も実行しない', async () => {
     const first = await manager.open(dir);
 
-    const other = join(TEST_ROOT, randomBytes(8).toString('hex'));
+    const other = tempDirFor('core-session-tests');
     await mkdir(other, { recursive: true });
-    await git(other, ['init', '--initial-branch=main']);
+    await runGit(other, ['init', '--initial-branch=main']);
     try {
       const second = await manager.open(other);
       const before = commandLog.size;
@@ -367,7 +358,7 @@ describe('RepositorySession / SessionManager', () => {
 
       expect(commandLog.size).toBe(before);
     } finally {
-      await rm(other, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
+      await removeDir(other);
     }
   });
 
@@ -384,14 +375,15 @@ describe('RepositorySession / SessionManager', () => {
   it('未追跡ファイルの diff は git を呼ばずに作る', async () => {
     await write('new.txt', 'a');
     const session = await manager.open(dir);
-    const before = commandLog.recent(50).filter((e) => e.args[0] === 'diff').length;
+    const before = commandLog.recent(50).filter((e) => logLabel(e)[0] === 'diff').length;
 
     const diff = await session.getDiff('new.txt', 'unstaged');
     expect(diff?.hunks[0]?.lines).toHaveLength(1);
 
-    const after = commandLog.recent(50).filter((e) => e.args[0] === 'diff').length;
+    const after = commandLog.recent(50).filter((e) => logLabel(e)[0] === 'diff').length;
     expect(after).toBe(before);
-    expect(commandLog.recent(5)[0]?.args[0]).toBe('read-untracked');
+    const last = commandLog.recent(5)[0];
+    expect(last === undefined ? undefined : logLabel(last)[0]).toBe('read-untracked');
   });
 
   it('タブを閉じると一覧から消える', async () => {
@@ -404,15 +396,15 @@ describe('RepositorySession / SessionManager', () => {
   it('タブを並び替えられる', async () => {
     const first = await manager.open(dir);
 
-    const other = join(TEST_ROOT, randomBytes(8).toString('hex'));
+    const other = tempDirFor('core-session-tests');
     await mkdir(other, { recursive: true });
-    await git(other, ['init', '--initial-branch=main']);
+    await runGit(other, ['init', '--initial-branch=main']);
     try {
       const second = await manager.open(other);
       manager.reorder([second.id, first.id]);
       expect(manager.list().map((s) => s.id)).toEqual([second.id, first.id]);
     } finally {
-      await rm(other, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
+      await removeDir(other);
     }
   });
 
@@ -425,15 +417,15 @@ describe('RepositorySession / SessionManager', () => {
   it('並び替えで渡されなかった既存タブは末尾に元の順序で残る', async () => {
     const first = await manager.open(dir);
 
-    const other = join(TEST_ROOT, randomBytes(8).toString('hex'));
+    const other = tempDirFor('core-session-tests');
     await mkdir(other, { recursive: true });
-    await git(other, ['init', '--initial-branch=main']);
+    await runGit(other, ['init', '--initial-branch=main']);
     try {
       const second = await manager.open(other);
       manager.reorder([]);
       expect(manager.list().map((s) => s.id)).toEqual([first.id, second.id]);
     } finally {
-      await rm(other, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
+      await removeDir(other);
     }
   });
 
@@ -448,48 +440,87 @@ describe('RepositorySession / SessionManager', () => {
 
   /*
    * コマンドバーへの通知（決定 26）。
-   * 発火点は track() の 1 箇所だけなので、ここが守れていれば全 git 実行が映る。
+   * 発火点は文脈の観測の口（git の spawn の 1 か所）なので、ここが守れていれば全 git 実行が映る。
    */
   it('git の実行ごとに開始と終了を通知する', async () => {
     await write('a.txt', 'x');
     const session = await manager.open(dir);
 
-    // 開くと status / for-each-ref / remote が走る（ルート解決は track を通らない）
+    // 開くと status / for-each-ref / remote が走る（ルート解決は記録しない実行なので観測の口を載せない）
     expect(started.map((e) => e.args[0])).toEqual(['status', 'for-each-ref', 'remote']);
     // 開始と終了は 1 対 1 で、全部終わっている
     expect(ended).toEqual(started.map((e) => e.opId));
     expect(started.every((e) => e.sessionId === session.id)).toBe(true);
     // opId は実行ごとに別のもの
     expect(new Set(started.map((e) => e.opId)).size).toBe(started.length);
+    // 記述子の区分が載る（renderer が読み込み帯の扱いを決めるのに使える）
+    expect(started.map((e) => [e.kind, e.activity])).toEqual([
+      ['read', 'state'],
+      ['read', 'state'],
+      ['read', 'state'],
+    ]);
   });
 
-  it('実行が失敗しても終了は必ず通知する（コマンドバーに出しっぱなしにしない）', async () => {
+  it('実行ログの引数は実際に渡した引数そのもの（前置オプションを含む）で、見出しは別の欄に入る', async () => {
+    await manager.open(dir);
+
+    const status = commandLog.recent(20).find((e) => logLabel(e)[0] === 'status');
+    expect(status?.label).toEqual(['status']);
+    expect(status?.args).toEqual([
+      ...READ_PREFIX,
+      'status',
+      '--porcelain=v2',
+      '-z',
+      '--branch',
+      '--untracked-files=all',
+      ...(DEFAULT_SETTINGS.preferences.noRenames ? ['--no-renames'] : []),
+    ]);
+  });
+
+  it('git の実行が失敗しても終了は必ず通知する（コマンドバーに出しっぱなしにしない）', async () => {
     const session = await manager.open(dir);
     started.length = 0;
     ended.length = 0;
 
-    await expect(session.track(['boom'], () => Promise.reject(new Error('失敗')))).rejects.toThrow('失敗');
+    await expect(session.getCommitFiles('0000000000000000000000000000000000000000')).rejects.toThrow();
+
+    expect(started.map((e) => e.args)).toEqual([['show', '0000000']]);
+    expect(ended).toEqual([started[0]?.opId]);
+    // 失敗も実際の終了コードと stderr で記録される
+    const entry = commandLog.recent(1)[0];
+    expect(entry?.exitCode).not.toBe(0);
+    expect(entry?.stderr).toBeDefined();
+  });
+
+  it('git ではない作業が失敗しても終了は必ず通知する', async () => {
+    const session = await manager.open(dir);
+    started.length = 0;
+    ended.length = 0;
+
+    await expect(session.activity(['boom'], () => Promise.reject(new Error('失敗')))).rejects.toThrow('失敗');
 
     expect(started.map((e) => e.args)).toEqual([['boom']]);
+    // git の実行ではないので区分は載らない
+    expect(started[0]?.kind).toBeUndefined();
     expect(ended).toEqual([started[0]?.opId]);
   });
 
   /*
-   * 診断 §11 残存指摘: track() は fetch/pull/push など全ての git 実行が通る唯一の関門。
-   * リモートに資格情報埋め込み URL（https://user:TOKEN@host/...）を設定していると、
-   * git の stderr にそれがそのまま現れることがある。redactUrl を通さずに
-   * commandLog へ渡ると平文でログに残ってしまう（クローン以外の経路での漏えい）。
+   * 診断 §11 残存指摘: リモートに資格情報埋め込み URL（https://user:TOKEN@host/...）を設定していると、
+   * git の stderr にそれがそのまま現れることがある。redactUrl を通さずに commandLog へ渡ると
+   * 平文でログに残ってしまう（クローン以外の経路での漏えい）。
+   * git の実行は観測の口が伏せる（gitObserver.test.ts）。git ではない作業の記録も同じく伏せる。
    */
-  it('fetch/push 相当の失敗で stderr に資格情報が残っていても、コマンドログでは伏せられる', async () => {
+  it('git ではない作業の失敗で文面に資格情報が残っていても、コマンドログでは伏せられる', async () => {
     const session = await manager.open(dir);
 
     const credentialedStderr =
       "fatal: unable to access 'https://user:TOKEN@host/repo.git/': The requested URL returned error: 403";
     await expect(
-      session.track(['fetch', 'origin'], () => Promise.reject(new Error(credentialedStderr))),
+      session.activity(['read-worktree', 'x'], () => Promise.reject(new Error(credentialedStderr))),
     ).rejects.toThrow();
 
-    const entry = commandLog.recent(20).find((e) => e.args[0] === 'fetch');
+    const entry = commandLog.recent(20).find((e) => logLabel(e)[0] === 'read-worktree');
     expect(entry?.stderr).toBeDefined();
     expect(entry?.stderr).not.toContain('TOKEN');
     expect(entry?.stderr).toContain('https://***@host/repo.git/');
@@ -503,10 +534,8 @@ describe('RepositorySession / SessionManager', () => {
    */
   describe('SSH 鍵の注入（リポジトリごと）', () => {
     /** 鍵を 1 リポジトリだけに登録した設定を作る。キーは必ず session.root に合わせる。 */
-    const withKey = (root: string, key: string): AppSettings => ({
-      ...DEFAULT_SETTINGS,
-      sshKeyPaths: { [root]: key },
-    });
+    const withKey = (root: string, key: string): AppSettings =>
+      withRepositorySettings(DEFAULT_SETTINGS, root, { sshKeyPath: key });
 
     it('鍵が未登録なら env を持たない（ユーザーの ssh 設定に任せる）', async () => {
       const session = await manager.create(dir);
@@ -609,11 +638,11 @@ describe('起動時のタブ復元', () => {
   beforeEach(async () => {
     dirs = [];
     for (let i = 0; i < 3; i += 1) {
-      const dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
+      const dir = tempDirFor('core-session-tests');
       await mkdir(dir, { recursive: true });
-      await git(dir, ['init', '--initial-branch=main']);
-      await git(dir, ['config', 'user.name', 'T']);
-      await git(dir, ['config', 'user.email', 't@example.invalid']);
+      await runGit(dir, ['init', '--initial-branch=main']);
+      await runGit(dir, ['config', 'user.name', 'T']);
+      await runGit(dir, ['config', 'user.email', 't@example.invalid']);
       dirs.push(dir);
     }
 
@@ -628,7 +657,7 @@ describe('起動時のタブ復元', () => {
 
   afterEach(async () => {
     for (const dir of dirs) {
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+      await removeDir(dir);
     }
   });
 
@@ -639,7 +668,7 @@ describe('起動時のタブ復元', () => {
     expect(manager.list()).toHaveLength(3);
 
     // status / for-each-ref / remote が走るのは 1 リポジトリ分だけ
-    const args = commandLog.recent(50).map((e) => e.args[0]);
+    const args = commandLog.recent(50).map((e) => logLabel(e)[0]);
     expect(args.filter((a) => a === 'status')).toHaveLength(1);
     expect(args.filter((a) => a === 'for-each-ref')).toHaveLength(1);
 
@@ -666,7 +695,7 @@ describe('起動時のタブ復元', () => {
   });
 
   it('開けないリポジトリは黙って飛ばす', async () => {
-    const missing = join(TEST_ROOT, 'does-not-exist-xyz');
+    const missing = tempDirFor('core-session-tests');
     const restored = await manager.restore([missing, ...dirs]);
     expect(restored).toHaveLength(3);
   });
@@ -688,7 +717,7 @@ describe('起動時のタブ復元', () => {
     const outer = dirs[0] ?? "";
     const broken = join(outer, 'broken-clone');
     await mkdir(broken, { recursive: true });
-    await git(broken, ['init', '--initial-branch=main']);
+    await runGit(broken, ['init', '--initial-branch=main']);
     await rm(join(broken, '.git', 'HEAD'));
 
     // 前提の確認: git 自身は成功して親を返す（この前提が崩れたらテストの意味が変わる）

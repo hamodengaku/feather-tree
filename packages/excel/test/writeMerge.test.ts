@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  compareWorkbooks,
+  inspectXlsx,
+  sheetConflictTargets,
   mergeXlsx,
   openWorkbook,
   openZip,
@@ -10,7 +13,7 @@ import {
   type Workbook,
   type XlsxSheetMerge,
 } from '../src/index.js';
-import { buildXlsx, type BookSpec } from './xlsxBuilder.js';
+import { buildXlsx, type BookSpec } from '@feathertree/testkit/xlsx';
 
 /*
  * ブックのセル単位の採用の組み立て（docs/07-xlsx-cell-merge.md）。
@@ -192,16 +195,29 @@ describe('行の挿入・削除', () => {
     ).toThrow(XlsxMergeError);
   });
 
-  it('行のずらし方が分からない部品を持つシートの行は動かさない', () => {
+  it('行のずらし方が分からない部品を持つシートでは、片側だけの行と両方を採用を「相手側を採れない」にする', () => {
+    /*
+     * 判定は conflict/targets.ts の 1 か所（書き出し器は書く直前に調べ直さない。docs/07 3.2）。
+     * 以前は mergeXlsx が書く直前に部品を調べ直して投げていた。
+     */
     const rels =
       '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
       '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>' +
       '</Relationships>';
     const o: BookSpec = { ...oursBook, extraParts: [{ name: 'xl/worksheets/_rels/sheet1.xml.rels', data: rels }] };
     const theirsBook: BookSpec = { sheets: [{ name: 'S', rows: [[1, 'x'], [2], [99], [3]] }, { name: 'T', rows: [[1]] }] };
-    expect(() =>
-      merge(o, theirsBook, [plan('S', [ours(0), ours(1), theirs(2), ours(2), ours(3)], [0, 1, 3, 4], 1, [0, 1, 2, 3], 1)]),
-    ).toThrow(/pivotTable/);
+    const oursBytes = buildXlsx(o);
+    const inspection = inspectXlsx(oursBytes, inflate)?.get('s');
+    expect(inspection?.unsafeRelations).toEqual(['pivotTable']);
+
+    const comparison = compareWorkbooks(open(oursBytes), open(buildXlsx(theirsBook)));
+    const sheet = comparison.sheets.find((s) => s.old?.name === 'S');
+    if (sheet === undefined) throw new Error('no sheet');
+    const targets = sheetConflictTargets(sheet, { old: comparison.old?.sst ?? [], new: comparison.new?.sst ?? [] }, inspection, true);
+    expect(targets.rows.length).toBeGreaterThan(0);
+    expect(targets.blocked.filter((b) => b.col === -1).every((b) => b.reason === 'unsafe-part')).toBe(true);
+    expect(targets.blocked.some((b) => b.reason === 'unsafe-part')).toBe(true);
+    expect(targets.bothBlocked).toBe('unsafe-part');
   });
 });
 

@@ -7,18 +7,25 @@
    * 念押しにすぎないため、main の確認の仕組みに載せない。「再表示しない」で切れ、
    * オプション > 環境タブで戻せる（設定 confirmCommitAndPush、アプリ全体で 1 つ）。
    */
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
+  import Modal from './Modal.svelte';
+
+  const repo = $derived(shell.repo);
 
   let dontShowAgain = $state(false);
 
   $effect(() => {
-    if (app.commitPushConfirmOpen) dontShowAgain = false;
+    if (shell.commitPushConfirmOpen) dontShowAgain = false;
   });
 </script>
 
-{#if app.commitPushConfirmOpen}
-  <div class="backdrop" role="presentation" onclick={() => app.cancelCommitAndPush()}></div>
-  <div class="dialog" role="alertdialog" aria-labelledby="commit-push-title" aria-describedby="commit-push-message">
+{#if shell.commitPushConfirmOpen}
+  <Modal
+    role="alertdialog"
+    labelledby="commit-push-title"
+    describedby="commit-push-message"
+    onbackdrop={() => repo.tree.cancelCommitAndPush()}
+  >
     <h2 id="commit-push-title">コミット&プッシュ</h2>
     <p id="commit-push-message" class="warn">プッシュの取り消しは困難です！</p>
     <p>本当に一括実行しますか？</p>
@@ -27,34 +34,13 @@
       <span>再表示しない</span>
     </label>
     <div class="actions">
-      <button onclick={() => app.cancelCommitAndPush()}>キャンセル</button>
-      <button class="danger" onclick={() => void app.acceptCommitAndPush(dontShowAgain)}>実行する</button>
+      <button onclick={() => repo.tree.cancelCommitAndPush()}>キャンセル</button>
+      <button class="danger" onclick={() => void repo.tree.acceptCommitAndPush(dontShowAgain)}>実行する</button>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--app-layer-modal-backdrop);
-    background: rgb(0 0 0 / 45%);
-  }
-
-  .dialog {
-    position: fixed;
-    z-index: var(--app-layer-modal);
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    width: min(440px, 90vw);
-    padding: 18px 20px;
-    background: var(--app-bg-surface);
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
-  }
-
   h2 {
     margin: 0 0 10px;
     font-size: 15px;

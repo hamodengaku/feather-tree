@@ -1,5 +1,5 @@
 import { applyTokens, type ThemeTokens } from '@feathertree/base-ui';
-import type { SettingsDto } from '@feathertree/ipc';
+import type { ThemeName } from '@feathertree/domain';
 
 /**
  * FeatherTree のパレット。
@@ -10,8 +10,6 @@ import type { SettingsDto } from '@feathertree/ipc';
  * クラシック  — 無彩色のグレー基調（0.0.0 期からの配色）
  * フェザー — オレンジ味の緋色を基調にした配色（既定）
  */
-
-type ThemeName = SettingsDto['theme'];
 
 const CLASSIC_DARK: ThemeTokens = {
   '--app-bg-app': '#1b1d21',

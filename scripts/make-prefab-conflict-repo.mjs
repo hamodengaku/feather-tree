@@ -12,10 +12,7 @@
 //
 // ここで実行する git は「本リポジトリのソース管理」ではなく、検証用フィクスチャの作成
 // （CLAUDE.md 規約 1 の例外）。作成先は .tmp/ 配下に限定する。
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { commitConflict, createDemoRepo } from './lib/demoRepo.mjs';
 
 const LF = String.fromCharCode(10);
 
@@ -59,35 +56,9 @@ const theirs = prefab(
   go(400, 'Label', { father: 300 }),
 );
 
-const root = resolve(import.meta.dirname, '..');
-const repo = resolve(root, '.tmp/prefab-conflict-repo');
-await rm(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-mkdirSync(repo, { recursive: true });
-
-const git = (...args) => spawnSync('git', args, { cwd: repo, stdio: 'ignore', windowsHide: true }).status;
-const must = (...args) => {
-  if (git(...args) !== 0) throw new Error(`git ${args.join(' ')} が失敗しました`);
-};
-const put = (text) => writeFileSync(join(repo, 'Main.prefab'), text, 'utf8');
-
-must('init', '--initial-branch=main');
-must('config', 'user.name', 'FeatherTree Demo');
-must('config', 'user.email', 'demo@example.invalid');
-must('config', 'core.autocrlf', 'false');
-must('config', 'commit.gpgsign', 'false');
-
-put(base);
-must('add', '-A');
-must('commit', '-m', '共通祖先');
-
-must('switch', '-c', 'topic');
-put(theirs);
-must('commit', '-am', '相手側の編集');
-
-must('switch', 'main');
-put(ours);
-must('commit', '-am', '自分側の編集');
+const repo = await createDemoRepo('prefab-conflict-repo');
+const put = (text) => () => repo.write('Main.prefab', text);
 
 // 衝突で exit 1 になるのが正しい
-git('merge', 'topic');
-process.stdout.write(`作成しました: ${repo}${LF}`);
+await commitConflict(repo, { base: put(base), theirs: put(theirs), ours: put(ours) });
+process.stdout.write(`作成しました: ${repo.dir}${LF}`);

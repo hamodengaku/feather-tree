@@ -13,12 +13,15 @@
    * **`<table>` は使わない。** 未変更行の 2 列結合を colspan でやると、行数が数千に
    * なったときに仮想化と両立しない。grid なら `grid-column: span 2` で同じ見た目になる。
    */
-  import { app } from '../lib/appState.svelte.js';
-  import { adoptedSide, conflictEntryIndex, isConflictNode, unityColumnLabels } from '../lib/unityConflict.js';
+  import { shell } from '../state/index.js';
+  import { adoptedSide, conflictEntryIndex, isConflictNode, unityColumnLabels } from '@feathertree/domain';
   import type { UnityRowDto } from '@feathertree/ipc';
+  import { PaneSize, resizeDrag } from '../lib/paneSize.svelte.js';
 
-  const detail = $derived(app.unityNode);
-  const view = $derived(app.unityView);
+  const repo = $derived(shell.repo);
+
+  const detail = $derived(repo.unity.node);
+  const view = $derived(repo.unity.view);
   const staged = $derived(view?.staged ?? false);
   // 未マージなら 変更前 / 変更後 ではなく 自分側 / 相手側
   const columns = $derived(unityColumnLabels(view?.conflict ?? null));
@@ -29,7 +32,7 @@
   const conflict = $derived(view?.conflict ?? null);
   const conflictIndex = $derived(conflictEntryIndex(conflict));
   const adopted = $derived(
-    detail === null ? null : adoptedSide(conflict, conflictIndex, app.unityChoices, detail.nodeId),
+    detail === null ? null : adoptedSide(conflict, conflictIndex, repo.unity.choices, detail.nodeId),
   );
   // 両側が変えた衝突のノードなら、変わった行を強調色（コンフリ色）で出す
   const conflictNode = $derived(detail === null ? false : isConflictNode(conflict, conflictIndex, detail.nodeId));
@@ -38,33 +41,30 @@
   /*
    * 列幅の変更（2026-10-10）。見出しの縦線を掴んで動かす。本体の行には縦線を出さない。
    * 3 列目は残り全部（minmax(0, 1fr)）。
+   *
+   * ドラッグの扱いはペインの分割線と同じ（SplitPane の PaneSize と resizeDrag）。見た目だけが違う
+   * （見出しの中の細い縦線）。幅は**設定に保存しない**ので、保存先はタブの状態（repo.unity）にしてある。
    */
   const COLUMN_MIN = 60;
   const COLUMN_MAX = 1200;
-  let resizing: { column: 'key' | 'old'; startX: number; startWidth: number } | null = null;
-
-  function startResize(event: PointerEvent, column: 'key' | 'old'): void {
-    const startWidth = column === 'key' ? app.unityKeyColumnWidth : app.unityOldColumnWidth;
-    resizing = { column, startX: event.clientX, startWidth };
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-  }
-
-  function moveResize(event: PointerEvent): void {
-    if (resizing === null) return;
-    const width = Math.min(COLUMN_MAX, Math.max(COLUMN_MIN, resizing.startWidth + event.clientX - resizing.startX));
-    if (resizing.column === 'key') app.unityKeyColumnWidth = width;
-    else app.unityOldColumnWidth = width;
-  }
-
-  function endResize(event: PointerEvent): void {
-    if (resizing === null) return;
-    resizing = null;
-    (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
-  }
+  const keyColumn = new PaneSize({
+    read: () => repo.unity.keyColumnWidth,
+    save: (px) => (repo.unity.keyColumnWidth = px),
+    min: () => COLUMN_MIN,
+    max: () => COLUMN_MAX,
+    axis: 'x',
+  });
+  const oldColumn = new PaneSize({
+    read: () => repo.unity.oldColumnWidth,
+    save: (px) => (repo.unity.oldColumnWidth = px),
+    min: () => COLUMN_MIN,
+    max: () => COLUMN_MAX,
+    axis: 'x',
+  });
 
   /** 選択中のノードの名前（見出しに出す）。 */
   const nodeName = $derived(
-    view?.nodes.find((n) => n.id === app.unitySelectedNode)?.name ?? '',
+    view?.nodes.find((n) => n.id === repo.unity.selectedNode)?.name ?? '',
   );
 
   const nodeSelection = $derived(detail?.selection ?? null);
@@ -95,15 +95,15 @@
         class="node-stage"
         type="button"
         title="このノードの変更をまとめて{actionLabel}します（配下のコンポーネントは含みません）"
-        onclick={() => void app.applyUnitySelection(nodeSelection)}
+        onclick={() => void repo.unity.applySelection(nodeSelection)}
         >コンポーネントを{actionLabel}</button
       >
     {/if}
   </div>
 
-  {#if app.unitySelectedNode === null}
+  {#if repo.unity.selectedNode === null}
     <p class="empty">左でゲームオブジェクトかコンポーネントを選んでください。</p>
-  {:else if app.unityNodeLoading && detail === null}
+  {:else if repo.unity.nodeLoading && detail === null}
     <p class="empty">読み込み中…</p>
   {:else if detail === null || detail.rows.length === 0}
     <p class="empty">表示できる変数がありません。</p>
@@ -114,8 +114,8 @@
       class:adopt-ours={adopted === 'ours'}
       class:adopt-theirs={adopted === 'theirs'}
       class:conflict-node={conflictNode}
-      style:--col-key="{app.unityKeyColumnWidth}px"
-      style:--col-old="{app.unityOldColumnWidth}px"
+      style:--col-key="{keyColumn.value}px"
+      style:--col-old="{oldColumn.value}px"
       role="table"
       aria-label="コンポーネントの差分"
     >
@@ -127,9 +127,7 @@
             role="separator"
             aria-orientation="vertical"
             aria-label="変数の列の幅"
-            onpointerdown={(event) => startResize(event, 'key')}
-            onpointermove={moveResize}
-            onpointerup={endResize}
+            use:resizeDrag={{ size: keyColumn }}
           ></span>
         </span>
         <span role="columnheader" class="th">
@@ -139,9 +137,7 @@
             role="separator"
             aria-orientation="vertical"
             aria-label="{columns[0]}の列の幅"
-            onpointerdown={(event) => startResize(event, 'old')}
-            onpointermove={moveResize}
-            onpointerup={endResize}
+            use:resizeDrag={{ size: oldColumn }}
           ></span>
         </span>
         <span role="columnheader" class="th">{columns[1]}</span>
@@ -170,7 +166,7 @@
                 class="row-stage"
                 type="button"
                 title={rowTitle(row)}
-                onclick={() => void app.applyUnitySelection(row.selection)}
+                onclick={() => void repo.unity.applySelection(row.selection)}
               >
                 1 パラメータだけ{actionLabel}{row.alsoStages > 0 ? ' ⚠' : ''}
               </button>

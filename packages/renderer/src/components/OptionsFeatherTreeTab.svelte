@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import AppIcon from './AppIcon.svelte';
 
   /*
@@ -7,12 +7,12 @@
    * 確認中は結果欄を空にする（「今すぐ確認」ボタン側の文字で分かるので二重に出さない）。
    */
   const updateResultText = $derived.by((): string => {
-    if (app.checkingUpdate) return '';
-    if (app.updateState.outcome === 'new-version') {
-      return `新しいバージョン ${app.updateState.version ?? ''} があります`;
+    if (shell.checkingUpdate) return '';
+    if (shell.updateState.outcome === 'new-version') {
+      return `新しいバージョン ${shell.updateState.version ?? ''} があります`;
     }
-    if (app.updateState.outcome === 'up-to-date') return '最新です';
-    if (app.updateState.outcome === 'failed') return '確認できませんでした';
+    if (shell.updateState.outcome === 'up-to-date') return '最新です';
+    if (shell.updateState.outcome === 'failed') return '確認できませんでした';
     return ''; // 'unknown'（まだ 1 度も確認していない）
   });
 </script>
@@ -28,7 +28,7 @@
   <div class="plate">
     <AppIcon size={64} />
     <h1>FeatherTree</h1>
-    <p class="note">バージョン {app.appInfo?.appVersion ?? '不明'}</p>
+    <p class="note">バージョン {shell.appInfo?.appVersion ?? '不明'}</p>
   </div>
 
   <div class="block">
@@ -37,25 +37,25 @@
     <label class="check">
       <input
         type="checkbox"
-        checked={app.settings?.checkForUpdates ?? true}
-        onchange={(e) => void app.setCheckForUpdates(e.currentTarget.checked)}
+        checked={shell.preferences?.checkForUpdates ?? true}
+        onchange={(e) => void shell.setCheckForUpdates(e.currentTarget.checked)}
       />
       <span>起動時に自動で確認する（24 時間に 1 回）</span>
     </label>
 
     <div class="update-row">
-      <button onclick={() => void app.checkForUpdatesNow()} disabled={app.checkingUpdate}>
-        {app.checkingUpdate ? '確認中…' : '今すぐ確認'}
+      <button onclick={() => void shell.checkForUpdatesNow()} disabled={shell.checkingUpdate}>
+        {shell.checkingUpdate ? '確認中…' : '今すぐ確認'}
       </button>
       {#if updateResultText.length > 0}
         <span class="update-result">{updateResultText}</span>
       {/if}
     </div>
 
-    {#if app.hasUpdateAvailable}
+    {#if shell.hasUpdateAvailable}
       <div class="update-row">
-        <button onclick={() => void app.openUpdateReleasePage()}>ダウンロードページを開く</button>
-        <button onclick={() => void app.dismissUpdate()}>この版は通知しない</button>
+        <button onclick={() => void shell.openUpdateReleasePage()}>ダウンロードページを開く</button>
+        <button onclick={() => void shell.dismissUpdate()}>この版は通知しない</button>
       </div>
     {/if}
   </div>

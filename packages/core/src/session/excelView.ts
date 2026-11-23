@@ -34,9 +34,10 @@ import {
   GitCommandError,
   GitNotFoundError,
   WorktreeFileLockedError,
+  classifyGitFailure,
   readBlobFiltered,
-  revisionSpec,
   readWorktreeBytes,
+  scanConflictMarkers,
   type BlobBytes,
   type FilteredRevision,
   type GitContext,
@@ -45,6 +46,9 @@ import {
 import { zlibInflater } from './zlibInflater.js';
 import { isOpenableExcelPath } from './excelFiles.js';
 import { contentHash } from './contentHash.js';
+import { carryKey, conflictToken, type ConflictIdentity } from './conflict/identity.js';
+import type { OverwriteCheck } from './conflict/overwrite.js';
+import { readConflictWorktree } from './conflict/worktree.js';
 
 /** 側ごとの状態。ok 以外は画面で案内に写す。 */
 export type ExcelSideState =
@@ -115,7 +119,7 @@ export interface ExcelComparison {
   readonly path: string;
   /** HEAD 側を読んだパス（リネームなら元のパス）。 */
   readonly headPath: string;
-  readonly statusSeq: number;
+  readonly worktreeRev: number;
   /** キャッシュの世代。トークンに使う。 */
   readonly gen: number;
   /** 未マージのときは old = 自分側、new = 相手側（決定 34）。 */
@@ -132,15 +136,20 @@ export interface ExcelComparison {
 
 /** 組み立てに要るものだけ。`RepositorySession` がこれを満たす。 */
 export interface ExcelViewSource {
-  readonly statusSeq: number;
+  readonly worktreeRev: number;
   readonly snapshot: StatusSnapshot | null;
   context(signal?: AbortSignal): GitContext;
-  /** 実行ログに載せるための包み。ここを通らない読み取りがあると「実行ログに出ない git」ができてしまう。 */
-  track<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
+  /**
+   * git ではない作業（作業ツリーの直接読み）を実行ログに載せる包み。git の実行は文脈（context）の観測の口が
+   * 記録するので、ここには通さない（通すと二重に載る）。
+   */
+  activity<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
 }
 
-/** LFS（や他の smudge フィルタ）の失敗の文面。`policy/errorMapping.ts` の LFS 行と揃える。 */
-const LFS_FAILURE = /smudge filter|git-lfs|external filter|filter-process|Error downloading object/i;
+/** LFS（や他の smudge フィルタ）の失敗か。文面の照合は git 層の execution/failure.ts（理由 `filter-or-lfs-trouble`）。 */
+function isLfsFailure(stderr: string): boolean {
+  return classifyGitFailure(stderr).includes('filter-or-lfs-trouble');
+}
 
 /** イベントループへ 1 回譲る（シートの間で IPC や描画を止めないため）。 */
 function yieldToLoop(): Promise<void> {
@@ -183,7 +192,7 @@ export async function buildExcelComparison(
   signal?: AbortSignal,
   limits: ExcelLimits = DEFAULT_LIMITS,
 ): Promise<ExcelComparison> {
-  const statusSeq = source.statusSeq;
+  const worktreeRev = source.worktreeRev;
   const entry = source.snapshot?.entries.find((e) => e.path === path);
 
   // 開けない形式（.xls / .xlsb）は git を起動せずに案内だけを返す（決定 33「一覧に出すが案内のみ。git は 0」）
@@ -195,7 +204,7 @@ export async function buildExcelComparison(
     return {
       path,
       headPath: path,
-      statusSeq,
+      worktreeRev,
       gen,
       old: side(oldPresent),
       new: side(newPresent),
@@ -214,7 +223,7 @@ export async function buildExcelComparison(
 
   const oldSide = headKnownAbsent
     ? ABSENT
-    : (await readGitSide(source, ctx, 'HEAD', headPath, limits, signal)).side;
+    : (await readGitSide(ctx, 'HEAD', headPath, limits, signal)).side;
   throwIfAborted(signal);
 
   const newSide = (await readWorktreeSide(source, ctx, path, limits, signal)).side;
@@ -224,7 +233,7 @@ export async function buildExcelComparison(
   return {
     path,
     headPath,
-    statusSeq,
+    worktreeRev,
     gen,
     old: oldSide,
     new: newSide,
@@ -250,7 +259,6 @@ interface ReadSide {
  * もう片側は見せる（要件 E7「片側が駄目でも、もう片側は見せる」）。
  */
 async function readGitSide(
-  source: ExcelViewSource,
   ctx: GitContext,
   revision: FilteredRevision,
   path: string,
@@ -258,13 +266,11 @@ async function readGitSide(
   signal: AbortSignal | undefined,
 ): Promise<ReadSide> {
   try {
-    const read = await source.track(['cat-file', revisionSpec(revision) + path], () =>
-      readBlobFiltered(ctx, revision, path, { maxBytes: limits.maxFileBytes }),
-    );
+    const read = await readBlobFiltered(ctx, revision, path, { maxBytes: limits.maxFileBytes });
     return { side: await openSide(path, read, limits, signal), raw: read?.kind === 'ok' ? read.bytes : null };
   } catch (err) {
     if (err instanceof GitCancelledError || err instanceof GitNotFoundError) throw err;
-    if (err instanceof GitCommandError && LFS_FAILURE.test(err.stderr)) {
+    if (err instanceof GitCommandError && isLfsFailure(err.stderr)) {
       return { side: { state: 'lfs-failed', workbook: null, bytes: 0, detail: err.stderr.trim() }, raw: null };
     }
     const detail = err instanceof GitCommandError ? err.stderr.trim() : err instanceof Error ? err.message : String(err);
@@ -281,7 +287,7 @@ async function readWorktreeSide(
   signal: AbortSignal | undefined,
 ): Promise<ReadSide & { readonly read: BlobBytes | null | 'locked' }> {
   try {
-    const read = await source.track(['read-worktree', path], () =>
+    const read = await source.activity(['read-worktree', path], () =>
       readWorktreeBytes(ctx, path, { maxBytes: limits.maxFileBytes }),
     );
     return { side: await openSide(path, read, limits, signal), raw: read?.kind === 'ok' ? read.bytes : null, read };
@@ -296,13 +302,6 @@ async function readWorktreeSide(
 /** バイト列のハッシュ（無ければ null）。 */
 export function hashOf(bytes: Uint8Array | null): string | null {
   return bytes === null ? null : contentHash(bytes);
-}
-
-/** 作業ツリーの指紋。無ければ 'absent'、大きすぎる・読めなければ 'unknown'。 */
-export function worktreeFingerprint(read: BlobBytes | null | 'locked'): string {
-  if (read === null) return 'absent';
-  if (read === 'locked' || read.kind !== 'ok') return 'unknown';
-  return contentHash(read.bytes);
 }
 
 function sameBytes(a: Uint8Array | null, b: Uint8Array | null): boolean {
@@ -323,17 +322,19 @@ async function buildConflictComparison(
   signal: AbortSignal | undefined,
   limits: ExcelLimits,
 ): Promise<ExcelComparison> {
-  const statusSeq = source.statusSeq;
+  const worktreeRev = source.worktreeRev;
   const ctx = source.context(signal);
   const csv = isCsvPath(path);
 
-  const worktree = await readWorktreeSide(source, ctx, path, limits, signal);
+  // 作業ツリーは共通の読み方で（指紋は書く直前の照合と同じ作り方になる。conflict/worktree.ts）
+  const worktree = await readConflictWorktree(source, path, 'read-worktree', { maxBytes: limits.maxFileBytes, signal });
   throwIfAborted(signal);
-  const fingerprint = worktreeFingerprint(worktree.read);
+  const fingerprint = worktree.fingerprint;
 
   let markers: ExcelMarkerState = csv ? 'none' : 'not-csv';
-  if (csv && worktree.raw !== null) {
-    const split = splitCsvConflict(worktree.raw);
+  if (csv && worktree.bytes !== null) {
+    // マーカーの走査は git 層の 1 か所。excel 層は結果を受け取って両側を組むだけ
+    const split = splitCsvConflict(worktree.bytes, scanConflictMarkers(worktree.bytes));
     markers = split.kind;
     if (split.kind === 'split') {
       const oldSide = await openSide(path, { kind: 'ok', bytes: Buffer.from(split.ours) }, limits, signal);
@@ -342,7 +343,7 @@ async function buildConflictComparison(
       return {
         path,
         headPath: path,
-        statusSeq,
+        worktreeRev,
         gen,
         old: oldSide,
         new: newSide,
@@ -363,16 +364,16 @@ async function buildConflictComparison(
     }
   }
 
-  const ours = await readGitSide(source, ctx, 'ours', path, limits, signal);
+  const ours = await readGitSide(ctx, 'ours', path, limits, signal);
   throwIfAborted(signal);
-  const theirs = await readGitSide(source, ctx, 'theirs', path, limits, signal);
+  const theirs = await readGitSide(ctx, 'theirs', path, limits, signal);
   throwIfAborted(signal);
 
   let match: ExcelWorktreeMatch;
-  if (worktree.read === null) match = 'absent';
-  else if (worktree.raw === null) match = 'unknown';
-  else if (sameBytes(worktree.raw, ours.raw)) match = 'ours';
-  else if (sameBytes(worktree.raw, theirs.raw)) match = 'theirs';
+  if (worktree.state === 'absent') match = 'absent';
+  else if (worktree.bytes === null) match = 'unknown';
+  else if (sameBytes(worktree.bytes, ours.raw)) match = 'ours';
+  else if (sameBytes(worktree.bytes, theirs.raw)) match = 'theirs';
   else match = 'neither';
 
   const comparison = await drive(compareWorkbooksSteps(ours.side.workbook, theirs.side.workbook, limits), signal);
@@ -381,7 +382,7 @@ async function buildConflictComparison(
   return {
     path,
     headPath: path,
-    statusSeq,
+    worktreeRev,
     gen,
     old: ours.side,
     new: theirs.side,
@@ -412,9 +413,36 @@ function sheetsComplete(comparison: WorkbookComparison): boolean {
   );
 }
 
-/** トークン（古いキャッシュを検出するための鍵）。 */
+/** 未マージの比較の両側の指紋（conflict/identity.ts）。段の方式は段の指紋も持つ（書く直前に段を読み直して照合する）。 */
+export function excelConflictIdentity(conflict: ExcelConflict): ConflictIdentity {
+  return {
+    worktree: conflict.fingerprint,
+    stages: conflict.source === 'stages' ? conflict.stageHashes : null,
+  };
+}
+
+/**
+ * トークン（古いキャッシュを検出するための鍵）。作業ツリーの世代と比較のキャッシュの世代に、未マージなら両側の指紋を足す
+ * （Unity と同じ作り方。conflict/identity.ts）。
+ */
 export function excelToken(view: ExcelComparison): string {
-  return String(view.statusSeq) + ':' + String(view.gen);
+  const generation = String(view.worktreeRev) + ':' + String(view.gen);
+  return conflictToken(generation, view.conflict === null ? null : excelConflictIdentity(view.conflict));
+}
+
+/** 選択の持ち越しの鍵（DTO の `conflict.fingerprint`）。パス・source とこれが同じ間だけ、renderer は採り方を持ち越す。 */
+export function excelCarryKey(conflict: ExcelConflict): string {
+  return carryKey(excelConflictIdentity(conflict));
+}
+
+/**
+ * 上書きの確認の材料（conflict/overwrite.ts）。段の方式（ブック・マーカーの読めない CSV）だけ。
+ * マーカーの方式はマーカーごと書き換えるので無確認（決定 34）。
+ */
+export function excelOverwriteCheck(view: ExcelComparison): OverwriteCheck | null {
+  const conflict = view.conflict;
+  if (conflict === null || conflict.source !== 'stages') return null;
+  return { path: view.path, worktree: conflict.worktree, fingerprint: conflict.fingerprint };
 }
 
 /** シートの幾何。初めて求められたときに作る。シートが無ければ null。 */

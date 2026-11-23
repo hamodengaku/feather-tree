@@ -3,18 +3,15 @@ import '@feathertree/base-ui/src/base.css';
 import './theme/tokens.css';
 import Splash from './Splash.svelte';
 import { applyTheme } from './lib/theme.js';
-import type { SettingsDto } from '@feathertree/ipc';
+import { THEMES, type ThemeName } from '@feathertree/domain';
 
 /**
  * スプラッシュのエントリ（決定 28）。renderer の 2 つ目の入力。
  *
  * **このウィンドウは preload を持たないので `window.ft` が無い。** IPC は一切使えない。
  * 必要な値（テーマとバージョン）は main がクエリ文字列で渡してくる。
+ * テーマの名前の一覧は設定の定義（domain）から取る。
  */
-
-type ThemeName = SettingsDto['theme'];
-
-const THEMES: readonly ThemeName[] = ['classic-dark', 'classic-light', 'phoenix-dark', 'phoenix-light'];
 
 /** クエリのテーマ名。main が渡すので普通は正しいが、不正なら既定へ落として起動を止めない。 */
 function readTheme(params: URLSearchParams): ThemeName {

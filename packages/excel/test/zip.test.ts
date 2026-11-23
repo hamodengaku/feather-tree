@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { METHOD_DEFLATE, openZip, readZipEntry, sniffExcel, type Inflater } from '../src/index.js';
-import { buildZip, identityInflater } from './zipBuilder.js';
+import { buildZip, identityInflater } from '@feathertree/testkit/xlsx';
 
 const text = (b: Uint8Array): string => new TextDecoder().decode(b);
 

@@ -1,8 +1,7 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRepo, GIT_PATH, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
 import {
   CommandLog,
   DEFAULT_SETTINGS,
@@ -11,31 +10,18 @@ import {
   StaleDiffError,
 } from '../src/index.js';
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-hunk-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
 const LF = String.fromCharCode(10);
 const SP = String.fromCharCode(32);
 
-function git(cwd: string, args: readonly string[]): Promise<void> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true, stdio: 'ignore' });
-    child.on('error', rej);
-    child.on('close', (code) => (code === 0 ? res() : rej(new Error(`git failed: ${String(code)}`))));
-  });
-}
-
 describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
+  let repo: TestRepo;
   let dir: string;
   let manager: SessionManager;
   let commandLog: CommandLog;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
+    repo = await createRepo({ suite: 'core-hunk-tests' });
+    dir = repo.dir;
 
     commandLog = new CommandLog();
     manager = new SessionManager({
@@ -47,7 +33,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
+    await repo.cleanup();
   });
 
   async function write(rel: string, content: string): Promise<void> {
@@ -63,8 +49,8 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
   }> {
     const base = Array.from({ length: 30 }, (_, i) => `line${String(i + 1)}`);
     await write('a.txt', base.join(LF) + LF);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
 
     const edited = [...base];
     edited[1] = 'CHANGED-A';
@@ -87,7 +73,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
     ]);
 
     expect(outcome.affected).toBe(2);
-    expect(outcome.statusSeq).toBe(session.statusSeq);
+    expect(outcome.revs).toEqual(session.revisions);
 
     const staged = await session.getDiff('a.txt', 'staged');
     expect(staged?.hunks).toHaveLength(1);
@@ -106,7 +92,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
     ]);
 
     const added = commandLog.recent(10).slice(0, commandLog.size - before);
-    const labels = added.map((e) => e.args.join(SP)).reverse();
+    const labels = added.map((e) => logLabel(e).join(SP)).reverse();
     expect(labels[0]).toBe('diff' + SP + 'a.txt');
     expect(labels[1]).toBe('apply' + SP + '--cached');
     expect(labels[2]).toBe('status');
@@ -166,8 +152,8 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
 
   it('未追跡ファイルは hunk 単位で扱えない', async () => {
     await write('base.txt', 'x' + LF);
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('new.txt', ['a', 'b'].join(LF) + LF);
 
     const session = await manager.open(dir);
@@ -184,7 +170,7 @@ describe('SessionOperations の hunk / 行操作 (対応表 #33 / #34)', () => {
 
   it('ステージ済みの hunk を 1 つだけ戻せる', async () => {
     const { session, ops } = await openWithThreeHunks();
-    await git(dir, ['add', 'a.txt']);
+    await runGit(dir, ['add', 'a.txt']);
     await session.refreshStatus();
 
     const staged = await session.getDiff('a.txt', 'staged');

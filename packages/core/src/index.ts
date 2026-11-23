@@ -21,35 +21,66 @@ export type { GitVersionCheck } from './env/gitVersion.js';
 export { CommandLog, RefreshCoordinator, SettingsStore } from '@feathertree/base-core';
 export type { CommandLogEntry } from '@feathertree/base-core';
 
-export { mapGitOutput, mapGitStderr } from './policy/errorMapping.js';
+export { mapGitOutput, mapGitStderr, toMappedError } from './policy/errorMapping.js';
+export { gitInstallGuide } from './policy/gitInstallGuide.js';
+export type { GitInstallGuide } from './policy/gitInstallGuide.js';
 export type { FtErrorKind, MappedError } from './policy/errorMapping.js';
 export {
   DESTRUCTIVE_ACTIONS,
   describeAction,
   requiresConfirmation,
-} from './policy/destructiveActions.js';
-export type { ConfirmationSpec, DestructiveAction } from './policy/destructiveActions.js';
+} from '@feathertree/domain';
+export type { ConfirmationSpec, DestructiveAction } from '@feathertree/domain';
 export { OPEN_EXECUTABLE_CONFIRMATION, isExecutableFileName } from './policy/executableFile.js';
 export {
   MAX_IDENTITY_LENGTH,
   describeIdentityRejection,
   validateIdentityValue,
-} from './policy/gitIdentity.js';
-export type { IdentityRejection } from './policy/gitIdentity.js';
+} from '@feathertree/domain';
+export type { IdentityRejection } from '@feathertree/domain';
 export {
   MAX_STASH_MESSAGE_LENGTH,
   describeStashMessageRejection,
   validateStashMessage,
-} from './policy/stashMessage.js';
-export type { StashMessageRejection } from './policy/stashMessage.js';
+} from '@feathertree/domain';
+export type { StashMessageRejection } from '@feathertree/domain';
 
-export { DEFAULT_SETTINGS, normalizeSettings } from './settings/schema.js';
+export {
+  DEFAULT_LAYOUT,
+  DEFAULT_SETTINGS,
+  LAYOUT_VERSION,
+  SETTINGS_VERSION,
+  isLegacySettings,
+  migrateLegacySettings,
+  normalizeLayout,
+  normalizeRepositorySettings,
+  normalizeSettings,
+  repositorySettingsFor,
+  serializeLayout,
+  serializeSettings,
+  withRepositorySettings,
+} from './settings/schema.js';
 export { AppSettingsStore } from './settings/settingsStore.js';
-export type { AppSettings, PaneWidths, ThemeName } from './settings/schema.js';
+export type { SettingsIo, SettingsPaths } from './settings/settingsStore.js';
+export type {
+  AppSettings,
+  InternalRecord,
+  Layout,
+  Preferences,
+  RefocusUpdateMode,
+  RepositorySettings,
+  ThemeName,
+  ViewMode,
+  Workspace,
+} from './settings/schema.js';
 
-export { RepositorySession, toMappedError } from './session/repositorySession.js';
-export type { CommandStart, SessionChange, SessionDeps } from './session/repositorySession.js';
-export { SessionManager, displayNameOf } from './session/sessionManager.js';
+export { RepositorySession } from './session/repositorySession.js';
+export type { CommandStart, Executed, OperationStep, SessionDeps } from './session/repositorySession.js';
+export { HELD_SLICES, SLICES, SliceClock, ZERO_REVISIONS } from './session/slices.js';
+export type { HeldSlice, Revisions, SessionChange, SliceName } from './session/slices.js';
+export { OPERATION_EFFECTS } from './session/effects.js';
+export type { OperationEffect, OperationName } from './session/effects.js';
+export { BrokenRepositoryError, RestoreTimeoutError, SessionManager, displayNameOf } from './session/sessionManager.js';
 export { buildScriptIndex, EMPTY_SCRIPT_INDEX, extractGuid } from './session/scriptIndex.js';
 export type { ScriptIndex } from './session/scriptIndex.js';
 export {
@@ -58,7 +89,36 @@ export {
   rowsFor,
   selectionForNode,
   unityConflictToken,
+  unityOverwriteCheck,
 } from './session/unityView.js';
+export { unityConflictWrite } from './session/unityConflict.js';
+// 未マージの解消の共通の骨格（docs/08-refactor-plan.md 4.7）
+export {
+  FINGERPRINT_ABSENT,
+  FINGERPRINT_UNKNOWN,
+  OwnWrites,
+  assertConflictTarget,
+  carryKey,
+  conflictToken,
+  fingerprintIdentity,
+  overwriteConfirmation,
+  readConflictWorktree,
+  requireUnmerged,
+  textConflictWrite,
+  writeConflict,
+} from './session/conflict/index.js';
+export type {
+  ConflictGateSource,
+  ConflictIdentity,
+  ConflictTarget,
+  ConflictWorktree,
+  ConflictWrite,
+  ConflictWriteHost,
+  ConflictWriteOptions,
+  OverwriteCheck,
+  TextResolution,
+  WorktreeMatch,
+} from './session/conflict/index.js';
 export type {
   UnityConflict,
   UnityFormat,
@@ -72,6 +132,9 @@ export type { CloneOutcome, CloneTarget, SessionInfo } from './session/sessionMa
 // Excel 差分（決定 33）
 export {
   buildExcelComparison,
+  excelCarryKey,
+  excelConflictIdentity,
+  excelOverwriteCheck,
   excelToken,
   geometryOf,
   rowDiffOf,
@@ -92,7 +155,7 @@ export {
   conflictTargetsOf,
   planCsvResolution,
   planXlsxResolution,
-  resolveExcelConflict,
+  excelConflictWrite,
 } from './session/excelConflict.js';
 export type {
   ExcelBlockReason,
@@ -157,6 +220,7 @@ export type {
 export {
   ConflictUnsupportedError,
   NoSnapshotError,
+  NotUnmergedError,
   SessionOperations,
   StaleDiffError,
   StaleStashError,

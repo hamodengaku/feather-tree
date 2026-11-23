@@ -1,47 +1,97 @@
 import { describe, expect, it } from 'vitest';
-import { composeCsv, csvRecordSpans, csvRecords, encodeCsvField, splitCsvConflict, type CsvRowPlan } from '../src/index.js';
+import {
+  composeCsv,
+  csvRecordSpans,
+  csvRecords,
+  encodeCsvField,
+  splitCsvConflict,
+  type CsvMarkerScan,
+  type CsvRowPlan,
+} from '../src/index.js';
 
 /*
  * CSV のコンフリクト（決定 34）。マーカーの分解と、行・欄の継ぎ合わせ。
  * バイト列のまま扱うので、Shift_JIS の 2 バイト文字も壊さないことを確かめる。
+ *
+ * マーカーの走査は git 層の 1 か所（`scanConflictMarkers`）にしかなく、excel 層はその結果を受け取るだけ
+ * （このパッケージは git を参照できない）。ここではブロックの行番号を手で与えて、分解だけを確かめる。
+ * マーカーの読み方（7 文字固定・入れ子・閉じていない）は git 層のテストが見る。
  */
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
 const decode = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
 
-function split(text: string): { ours: string; theirs: string; blocks: number } {
-  const r = splitCsvConflict(encode(text));
+/** 行の頭の表（LF で区切るだけ）と、手で与えたブロック（1 始まりの行番号 [開始, 祖先, 区切り, 終わり]）。 */
+function scanOf(bytes: Uint8Array, blocks: readonly (readonly [number, number | null, number, number])[], malformed = false): CsvMarkerScan {
+  const starts: number[] = [];
+  let at = 0;
+  while (at < bytes.length) {
+    starts.push(at);
+    const nl = bytes.indexOf(0x0a, at);
+    if (nl < 0) break;
+    at = nl + 1;
+  }
+  starts.push(bytes.length);
+  return {
+    lineStarts: starts,
+    lineCount: starts.length - 1,
+    blocks: blocks.map(([startLine, baseLine, separatorLine, endLine]) => ({ startLine, baseLine, separatorLine, endLine })),
+    malformed,
+  };
+}
+
+function split(
+  text: string,
+  blocks: readonly (readonly [number, number | null, number, number])[],
+): { ours: string; theirs: string; blocks: number } {
+  const bytes = encode(text);
+  const r = splitCsvConflict(bytes, scanOf(bytes, blocks));
   if (r.kind !== 'split') throw new Error('not split: ' + r.kind);
   return { ours: decode(r.ours), theirs: decode(r.theirs), blocks: r.blocks };
 }
 
 describe('splitCsvConflict', () => {
   it('マーカーの外は両側に、中は各側に入る', () => {
-    const r = split('h,v\na,1\n<<<<<<< HEAD\nb,M\n=======\nb,T\nc,T\n>>>>>>> topic\nd,4\n');
+    const r = split('h,v\na,1\n<<<<<<< HEAD\nb,M\n=======\nb,T\nc,T\n>>>>>>> topic\nd,4\n', [[3, null, 5, 8]]);
     expect(r.blocks).toBe(1);
     expect(r.ours).toBe('h,v\na,1\nb,M\nd,4\n');
     expect(r.theirs).toBe('h,v\na,1\nb,T\nc,T\nd,4\n');
   });
 
   it('diff3 の共通祖先はどちらにも入れない・CRLF を保つ', () => {
-    const r = split('<<<<<<< HEAD\r\nx,M\r\n||||||| base\r\nx,B\r\n=======\r\nx,T\r\n>>>>>>> topic\r\n');
+    const r = split('<<<<<<< HEAD\r\nx,M\r\n||||||| base\r\nx,B\r\n=======\r\nx,T\r\n>>>>>>> topic\r\n', [[1, 3, 5, 7]]);
     expect(r.ours).toBe('x,M\r\n');
     expect(r.theirs).toBe('x,T\r\n');
   });
 
   it('>>>>>>> で改行なしに終わるファイルは、組んだ結果も改行なしで終わる', () => {
-    const r = split('a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> t');
+    const r = split('a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> t', [[2, null, 4, 6]]);
     expect(r.ours).toBe('a\nb');
     expect(r.theirs).toBe('a\nc');
+    const crlf = split('a\r\n<<<<<<< HEAD\r\nb\r\n=======\r\nc\r\n>>>>>>> t', [[2, null, 4, 6]]);
+    expect(crlf.ours).toBe('a\r\nb');
+  });
+
+  it('複数のブロックと Shift_JIS の本文を、元のバイトのまま両側へ分ける', () => {
+    // 「表」（0x95 0x5C）・「ポ」（0x83 0x7C）は 2 バイト目が ASCII の記号と同じ値
+    const bytes = Uint8Array.of(
+      ...encode('h\n<<<<<<< HEAD\n'), 0x95, 0x5c, ...encode('\n=======\n'), 0x83, 0x7c,
+      ...encode('\n>>>>>>> t\nm\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> t\n'),
+    );
+    const r = splitCsvConflict(bytes, scanOf(bytes, [[2, null, 4, 6], [8, null, 10, 12]]));
+    if (r.kind !== 'split') throw new Error('not split');
+    expect(r.blocks).toBe(2);
+    expect(Array.from(r.ours)).toEqual(Array.from(Uint8Array.of(...encode('h\n'), 0x95, 0x5c, ...encode('\nm\nx\n'))));
+    expect(Array.from(r.theirs)).toEqual(Array.from(Uint8Array.of(...encode('h\n'), 0x83, 0x7c, ...encode('\nm\ny\n'))));
   });
 
   it('マーカーが無い・壊れている・UTF-16 を見分ける', () => {
-    expect(splitCsvConflict(encode('a,1\n')).kind).toBe('none');
-    expect(splitCsvConflict(encode('<<<<<<< HEAD\na\n')).kind).toBe('malformed');
-    expect(splitCsvConflict(encode('<<<<<<< HEAD\n<<<<<<< x\n=======\n>>>>>>> t\n')).kind).toBe('malformed');
-    expect(splitCsvConflict(Uint8Array.of(0xff, 0xfe, 0x61, 0x00)).kind).toBe('unsupported');
-    // 8 文字目も同じ記号なら本文
-    expect(splitCsvConflict(encode('<<<<<<<< x\n')).kind).toBe('none');
+    const plain = encode('a,1\n');
+    expect(splitCsvConflict(plain, scanOf(plain, [])).kind).toBe('none');
+    const broken = encode('<<<<<<< HEAD\na\n');
+    expect(splitCsvConflict(broken, scanOf(broken, [], true)).kind).toBe('malformed');
+    const utf16 = Uint8Array.of(0xff, 0xfe, 0x61, 0x00);
+    expect(splitCsvConflict(utf16, scanOf(utf16, [])).kind).toBe('unsupported');
   });
 });
 

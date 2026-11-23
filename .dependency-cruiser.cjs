@@ -7,10 +7,29 @@
  *      → 土台は FeatherTree を一切知らない。これが流用可能性の担保
  *   2. 層の境界（git -> core -> main / renderer は View から git に到達できない）
  */
-const APP_PACKAGES = '^packages/(git|unity|excel|conflict-plan|core|ipc|main|preload|renderer)/';
+const APP_PACKAGES = '^packages/(git|unity|excel|domain|core|ipc|main|preload|renderer)/';
+
+/** テスト支援。テストからだけ読める（下の testkit-only-from-tests）ので、純関数の層の規則からは除く。 */
+const TESTKIT = '^packages/testkit/';
 
 module.exports = {
   forbidden: [
+    // ---------------------------------------------- テスト支援（docs/08-refactor-plan.md R0）
+    {
+      name: 'testkit-only-from-tests',
+      comment: 'testkit を読んでよいのはテストだけ。本体（src）から読むと配布物にテスト用のコードが混ざる',
+      severity: 'error',
+      from: { pathNot: '(^packages/testkit/)|(/test/)' },
+      to: { path: TESTKIT },
+    },
+    {
+      name: 'testkit-is-a-leaf',
+      comment: 'testkit は他の自社パッケージを参照しない。どの層のテストからでも読めるようにするため',
+      severity: 'error',
+      from: { path: TESTKIT },
+      to: { path: '^packages/(?!testkit/)' },
+    },
+
     // ---------------------------------------------- 土台と FeatherTree の境界
     {
       name: 'base-must-not-know-app',
@@ -26,7 +45,7 @@ module.exports = {
       severity: 'error',
       from: { path: '^packages/base-contract/' },
       // 自分自身の中の import は当然許す。他パッケージへの依存を禁止する
-      to: { path: '^packages/(?!base-contract/)' },
+      to: { path: '^packages/(?!base-contract/)', pathNot: TESTKIT },
     },
     {
       name: 'no-electron-outside-base-electron',
@@ -64,7 +83,7 @@ module.exports = {
         'unity 層は純関数の塊。git も core も知らない（決定 32。行対応付けは構造的な最小インタフェースで受ける）',
       severity: 'error',
       from: { path: '^packages/unity/' },
-      to: { path: '^packages/(?!unity/)' },
+      to: { path: '^packages/(?!unity/)', pathNot: TESTKIT },
     },
     {
       name: 'no-node-in-unity',
@@ -78,7 +97,7 @@ module.exports = {
       comment: 'excel 層は純関数の塊。git も core も知らない（決定 33。deflate の展開は関数の注入で受ける）',
       severity: 'error',
       from: { path: '^packages/excel/' },
-      to: { path: '^packages/(?!excel/)' },
+      to: { path: '^packages/(?!excel/)', pathNot: TESTKIT },
     },
     {
       name: 'no-node-in-excel',
@@ -88,18 +107,18 @@ module.exports = {
       to: { dependencyTypes: ['core'] },
     },
     {
-      name: 'conflict-plan-has-no-deps',
+      name: 'domain-has-no-deps',
       comment:
-        'conflict-plan は Excel のコンフリクトの採り方の規則だけを持つ純関数。core と renderer の両方から使うので、どのパッケージにも依存しない（決定 34）',
+        'domain は FeatherTree の規則の純関数。core と renderer の両方から使うので、どのパッケージにも依存しない（決定 35 の ①。Excel のコンフリクトの採り方＝旧 conflict-plan もここ）',
       severity: 'error',
-      from: { path: '^packages/conflict-plan/' },
-      to: { path: '^packages/(?!conflict-plan/)' },
+      from: { path: '^packages/domain/' },
+      to: { path: '^packages/(?!domain/)', pathNot: TESTKIT },
     },
     {
-      name: 'no-node-in-conflict-plan',
-      comment: 'conflict-plan は renderer からも使うので Node 組み込みを使わない',
+      name: 'no-node-in-domain',
+      comment: 'domain は renderer からも使うので Node 組み込みを使わない',
       severity: 'error',
-      from: { path: '^packages/conflict-plan/' },
+      from: { path: '^packages/domain/' },
       to: { dependencyTypes: ['core'] },
     },
     {
@@ -118,7 +137,8 @@ module.exports = {
     },
     {
       name: 'renderer-only-ipc-and-base-ui',
-      comment: 'View 層が参照できるのは @feathertree/ipc・@feathertree/conflict-plan と土台の base-ui / base-contract だけ',
+      comment:
+        'View 層が参照できるのは @feathertree/ipc・@feathertree/domain と土台の base-ui / base-contract だけ',
       severity: 'error',
       from: { path: '^packages/renderer/' },
       to: { path: '^packages/(git|unity|excel|core|main|preload|base-core|base-electron)/' },
@@ -128,7 +148,7 @@ module.exports = {
       comment: 'git 層は上位層を参照しない',
       severity: 'error',
       from: { path: '^packages/git/' },
-      to: { path: '^packages/(unity|excel|conflict-plan|core|ipc|main|preload|renderer)/' },
+      to: { path: '^packages/(unity|excel|domain|core|ipc|main|preload|renderer)/' },
     },
     {
       name: 'no-upward-from-core',
@@ -142,7 +162,7 @@ module.exports = {
       comment: 'ipc は契約のみ。実装を持つパッケージを参照しない（土台の base-contract は可）',
       severity: 'error',
       from: { path: '^packages/ipc/' },
-      to: { path: '^packages/(git|unity|excel|conflict-plan|core|main|preload|renderer|base-core|base-electron|base-ui)/' },
+      to: { path: '^packages/(git|unity|excel|core|main|preload|renderer|base-core|base-electron|base-ui)/' },
     },
     {
       name: 'no-circular',

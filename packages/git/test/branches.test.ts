@@ -11,13 +11,13 @@ import {
   switchBranch,
   switchToRemoteBranch,
 } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, type TestRepo } from '@feathertree/testkit';
 
 describe('リポジトリとブランチ (対応表 #1 / #3 / #4)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('a.txt', 'x');
     await commitAll(fx, 'init');
   });
@@ -61,7 +61,7 @@ describe('リポジトリとブランチ (対応表 #1 / #3 / #4)', () => {
 
   it('上流の ahead / behind を取得する', async () => {
     // ローカルに疑似リモートを作って追跡させる
-    const upstream = await createFixture();
+    const upstream = await createRepo();
     try {
       await upstream.write('u.txt', 'x');
       await commitAll(upstream, 'upstream init');
@@ -84,10 +84,10 @@ describe('リポジトリとブランチ (対応表 #1 / #3 / #4)', () => {
 });
 
 describe('ブランチ切替 (対応表 #12)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('a.txt', 'x');
     await commitAll(fx, 'init');
   });
@@ -106,7 +106,7 @@ describe('ブランチ切替 (対応表 #12)', () => {
   });
 
   it('リモートブランチを取り出すと上流つきのローカル枝ができる（対応表 #47）', async () => {
-    const upstream = await createFixture();
+    const upstream = await createRepo();
     try {
       await upstream.write('u.txt', 'x');
       await commitAll(upstream, 'upstream init');
@@ -131,7 +131,7 @@ describe('ブランチ切替 (対応表 #12)', () => {
   });
 
   it('同名のローカルブランチが既にあると取り出しは失敗する（main が #12 に振り分ける根拠）', async () => {
-    const upstream = await createFixture();
+    const upstream = await createRepo();
     try {
       await upstream.write('u.txt', 'x');
       await commitAll(upstream, 'upstream init');
@@ -165,10 +165,10 @@ describe('ブランチ切替 (対応表 #12)', () => {
 });
 
 describe('ブランチ作成 (対応表 #14)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('a.txt', 'x');
     await commitAll(fx, 'init');
   });
@@ -193,10 +193,10 @@ describe('ブランチ作成 (対応表 #14)', () => {
 });
 
 describe('マージ (対応表 #35)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('a.txt', 'base');
     await commitAll(fx, 'init');
   });
@@ -265,10 +265,10 @@ describe('マージ (対応表 #35)', () => {
 });
 
 describe('ブランチ削除 (対応表 #16)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('a.txt', 'x');
     await commitAll(fx, 'init');
   });
@@ -300,7 +300,7 @@ describe('ブランチ削除 (対応表 #16)', () => {
   });
 
   it('上流があってもリモート追跡ブランチには触れない', async () => {
-    const remote = await createFixture();
+    const remote = await createRepo();
     try {
       await remote.write('r.txt', 'r');
       await commitAll(remote, 'remote init');

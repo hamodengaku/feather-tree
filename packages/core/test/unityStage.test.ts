@@ -1,8 +1,7 @@
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { GIT_PATH, createRepo, runGit, type TestRepo } from '@feathertree/testkit';
 import { type GitContext, readBlobText } from '@feathertree/git';
 import {
   buildLineIndex,
@@ -32,21 +31,7 @@ import { CommandLog, DEFAULT_SETTINGS, SessionManager, SessionOperations } from 
  *     → #18 の diff から索引 → hunk / 行の座標 → ops.stageHunks
  */
 
-const TEST_ROOT = resolve(import.meta.dirname, '../../../.tmp/core-unity-tests');
-const GIT_PATH = process.env['FT_TEST_GIT'] ?? 'git';
 const LF = String.fromCharCode(10);
-
-function git(cwd: string, args: readonly string[]): Promise<string> {
-  return new Promise((res, rej) => {
-    const child = spawn(GIT_PATH, [...args], { cwd, shell: false, windowsHide: true });
-    let out = '';
-    child.stdout?.on('data', (c: Buffer) => (out += c.toString('utf8')));
-    child.on('error', rej);
-    child.on('close', (code) =>
-      code === 0 ? res(out) : rej(new Error('git failed: ' + String(code) + ' ' + args.join(' '))),
-    );
-  });
-}
 
 /** 2 つのプロパティを持つ Prefab。値を差し替えて「編集」を作る。 */
 function prefab(scale: string, active: string): string {
@@ -71,17 +56,14 @@ function prefab(scale: string, active: string): string {
 }
 
 describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）', () => {
+  let repo: TestRepo;
   let dir: string;
   let manager: SessionManager;
   let ctx: GitContext;
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
+    repo = await createRepo({ suite: 'core-unity-tests' });
+    dir = repo.dir;
 
     ctx = { gitPath: GIT_PATH, cwd: dir, tempDir: join(dir, '.ft-tmp') };
     manager = new SessionManager({
@@ -93,9 +75,7 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
-      () => undefined,
-    );
+    await repo.cleanup();
   });
 
   async function write(rel: string, content: string): Promise<void> {
@@ -145,8 +125,8 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 
   it('1 パラメータだけステージすると、狙った 1 行だけが index に入る', async () => {
     await write('Player.prefab', prefab('1', '1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
 
     // 2 か所を編集する（Transform の m_LocalScale.x と、GameObject の m_IsActive）
     await write('Player.prefab', prefab('2.5', '0'));
@@ -163,21 +143,21 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 
     await ops.stageHunks('Player.prefab', picks);
 
-    const staged = await git(dir, ['diff', '--cached', '--', 'Player.prefab']);
+    const staged = await runGit(dir, ['diff', '--cached', '--', 'Player.prefab']);
     // 狙った行だけが index に入っている
     expect(staged).toContain('+  m_LocalScale: {x: 2.5, y: 1, z: 1}');
     expect(staged).not.toContain('m_IsActive');
 
     // もう片方は未ステージのまま残っている
-    const unstaged = await git(dir, ['diff', '--', 'Player.prefab']);
+    const unstaged = await runGit(dir, ['diff', '--', 'Player.prefab']);
     expect(unstaged).toContain('m_IsActive');
     expect(unstaged).not.toContain('m_LocalScale');
   });
 
   it('作業ツリーには一切触れない（apply --cached の担保）', async () => {
     await write('Player.prefab', prefab('1', '1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Player.prefab', prefab('2.5', '0'));
 
     const before = await readFile(join(dir, 'Player.prefab'), 'utf8');
@@ -193,8 +173,8 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 
   it('ノード 1 つをステージすると、そのノードの変更行だけが入る（コンポーネントをステージ）', async () => {
     await write('Player.prefab', prefab('1', '1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Player.prefab', prefab('2.5', '0'));
 
     const { ops, rows, index } = await openView('Player.prefab');
@@ -204,7 +184,7 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 
     await ops.stageHunks('Player.prefab', picks);
 
-    const staged = await git(dir, ['diff', '--cached', '--', 'Player.prefab']);
+    const staged = await runGit(dir, ['diff', '--cached', '--', 'Player.prefab']);
     // Transform の変更だけが入り、GameObject の m_IsActive は入らない
     expect(staged).toContain('m_LocalScale');
     expect(staged).not.toContain('m_IsActive');
@@ -212,8 +192,8 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 
   it('未変更の行はステージできない（ボタンを出さない）', async () => {
     await write('Player.prefab', prefab('1', '1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Player.prefab', prefab('2.5', '1'));
 
     const { rows, index } = await openView('Player.prefab');
@@ -225,10 +205,10 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 
   it('アンステージも同じ座標で戻せる', async () => {
     await write('Player.prefab', prefab('1', '1'));
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await write('Player.prefab', prefab('2.5', '0'));
-    await git(dir, ['add', 'Player.prefab']);
+    await runGit(dir, ['add', 'Player.prefab']);
 
     const session = await manager.open(dir);
     const ops = new SessionOperations(session);
@@ -253,7 +233,7 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 
     await ops.unstageHunks('Player.prefab', picks);
 
-    const staged = await git(dir, ['diff', '--cached', '--', 'Player.prefab']);
+    const staged = await runGit(dir, ['diff', '--cached', '--', 'Player.prefab']);
     // m_LocalScale だけが index から戻り、m_IsActive はステージされたまま
     expect(staged).not.toContain('m_LocalScale');
     expect(staged).toContain('m_IsActive');
@@ -261,6 +241,7 @@ describe('Unity のパラメータ単位ステージ（決定 32 / 設計 A）',
 });
 
 describe('PrefabInstance の m_Modifications をステージする（要件 9）', () => {
+  let repo: TestRepo;
   let dir: string;
   let manager: SessionManager;
   let ctx: GitContext;
@@ -294,12 +275,8 @@ describe('PrefabInstance の m_Modifications をステージする（要件 9）
   }
 
   beforeEach(async () => {
-    dir = join(TEST_ROOT, randomBytes(8).toString('hex'));
-    await mkdir(dir, { recursive: true });
-    await git(dir, ['init', '--initial-branch=main']);
-    await git(dir, ['config', 'user.name', 'T']);
-    await git(dir, ['config', 'user.email', 't@example.invalid']);
-    await git(dir, ['config', 'core.autocrlf', 'false']);
+    repo = await createRepo({ suite: 'core-unity-tests' });
+    dir = repo.dir;
     ctx = { gitPath: GIT_PATH, cwd: dir, tempDir: join(dir, '.ft-tmp') };
     manager = new SessionManager({
       gitPath: GIT_PATH,
@@ -310,17 +287,15 @@ describe('PrefabInstance の m_Modifications をステージする（要件 9）
   });
 
   afterEach(async () => {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(
-      () => undefined,
-    );
+    await repo.cleanup();
   });
 
   it('1 要素を足す変更をステージすると、index の YAML が壊れない（4 行そろって入る）', async () => {
     const file = join(dir, 'Variant.prefab');
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, variant(false), 'utf8');
-    await git(dir, ['add', '-A']);
-    await git(dir, ['commit', '-m', 'init']);
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
     await writeFile(file, variant(true), 'utf8');
 
     const session = await manager.open(dir);
@@ -352,7 +327,7 @@ describe('PrefabInstance の m_Modifications をステージする（要件 9）
     expect(indexedRows.map((r) => r.key)).toContain('m_LocalScale.x');
 
     // `- target:` の行が落ちていない（落ちると壊れた YAML になる）
-    const staged = await git(dir, ['diff', '--cached', '--', 'Variant.prefab']);
+    const staged = await runGit(dir, ['diff', '--cached', '--', 'Variant.prefab']);
     expect(staged).toContain('+    - target: {fileID: 111, guid: aaa, type: 3}');
     expect(staged).toContain('+      propertyPath: m_LocalScale.x');
     expect(staged).toContain('+      value: 1.2');

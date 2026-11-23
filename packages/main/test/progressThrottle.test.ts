@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createProgressThrottle } from '../src/handlers/progressThrottle.js';
+import { createProgressThrottle } from '../src/features/progressThrottle.js';
 
 describe('createProgressThrottle（進捗通知の間引き）', () => {
   let sent: number[];

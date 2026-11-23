@@ -1,5 +1,8 @@
 /**
- * main と renderer の間の唯一の共有物。型と定数だけを置き、実装は一切書かない。
+ * main と renderer の間でやり取りするデータの型（DTO）。型だけを置き、実装は一切書かない。
+ *
+ * **呼び出しと通知の定義は `features/index.ts`（契約の単一定義）にある。** チャネル名は契約から導くので、
+ * ここには無い（docs/08-refactor-plan.md 4.3）。橋の形（`Bridge`）も契約から導く。
  *
  * docs/01-architecture.md 6 章の原則:
  *   1. すべて invoke / handle のリクエスト応答。投げっぱなしは進捗通知だけ
@@ -16,107 +19,17 @@ import type {
   BaseErrorKind,
   Result as BaseResult,
 } from '@feathertree/base-contract';
-
-export const CHANNELS = {
-  appGetInfo: 'app:getInfo',
-  appGetEnvironment: 'app:getEnvironment',
-  settingsGet: 'settings:get',
-  settingsUpdate: 'settings:update',
-  dialogPickFile: 'dialog:pickFile',
-  gitConfigGetIdentity: 'gitConfig:getIdentity',
-  gitConfigSetIdentity: 'gitConfig:setIdentity',
-  sshSetKey: 'ssh:setKey',
-
-  sessionPickAndCreate: 'session:pickAndCreate',
-  sessionLoad: 'session:load',
-  sessionOpen: 'session:open',
-  clonePickDirectory: 'clone:pickDirectory',
-  sessionCloneAndCreate: 'session:cloneAndCreate',
-  cloneCancel: 'clone:cancel',
-  sessionList: 'session:list',
-  sessionActivate: 'session:activate',
-  sessionClose: 'session:close',
-  sessionRefresh: 'session:refresh',
-  sessionReorder: 'session:reorder',
-
-  statusGetSummary: 'status:getSummary',
-  statusGetPage: 'status:getPage',
-
-  stage: 'op:stage',
-  unstage: 'op:unstage',
-  stageHunks: 'op:stageHunks',
-  unstageHunks: 'op:unstageHunks',
-  discard: 'op:discard',
-  deleteUntracked: 'op:deleteUntracked',
-  commit: 'op:commit',
-
-  diffGet: 'diff:get',
-  conflictGet: 'conflict:get',
-  conflictResolve: 'conflict:resolve',
-  logGetPage: 'log:getPage',
-  logHeadMessage: 'log:headMessage',
-  commitGetFiles: 'commit:getFiles',
-  commitGetDiff: 'commit:getDiff',
-  branchList: 'branch:list',
-  branchSwitch: 'branch:switch',
-  branchCreate: 'branch:create',
-  branchMerge: 'branch:merge',
-  branchDelete: 'branch:delete',
-  // 試行中のマージの取り消し（対応表 #51。Unity モード・Excel 差分モードの「マージをキャンセル」）
-  mergeAbort: 'merge:abort',
-
-  stashList: 'stash:list',
-  stashSave: 'stash:save',
-  stashApply: 'stash:apply',
-  stashDrop: 'stash:drop',
-  stashGetFiles: 'stash:getFiles',
-  stashGetDiff: 'stash:getDiff',
-
-  // Unity Prefab 差分モード（決定 32）
-  unityGetView: 'unity:getView',
-  unityGetNode: 'unity:getNode',
-  unityIndexScripts: 'unity:indexScripts',
-  unityResolveConflict: 'unity:resolveConflict',
-
-  // Excel 差分モード（決定 33）
-  excelListFiles: 'excel:listFiles',
-  excelGetView: 'excel:getView',
-  excelGetSheet: 'excel:getSheet',
-  excelGetRows: 'excel:getRows',
-  excelGetCell: 'excel:getCell',
-  excelGetRowDiff: 'excel:getRowDiff',
-  // Excel 差分モードのコンフリクトの採用（決定 34）
-  excelResolveConflict: 'excel:resolveConflict',
-
-  remoteList: 'remote:list',
-  remoteFetch: 'remote:fetch',
-  remotePull: 'remote:pull',
-  remotePush: 'remote:push',
-
-  shellOpenPath: 'shell:openPath',
-  shellShowInFolder: 'shell:showInFolder',
-  shellOpenTerminal: 'shell:openTerminal',
-
-  commandLogRecent: 'diag:commandLog',
-
-  // 更新通知（決定 29）
-  updateGetState: 'update:getState',
-  updateCheckNow: 'update:checkNow',
-  updateOpenReleasePage: 'update:openReleasePage',
-  updateDismiss: 'update:dismiss',
-
-  // main -> renderer の通知
-  eventSessionChanged: 'event:sessionChanged',
-  eventProgress: 'event:progress',
-  eventCloneProgress: 'event:cloneProgress',
-  eventFocusRefreshPrompt: 'event:focusRefreshPrompt',
-  eventCommandStart: 'event:commandStart',
-  eventCommandEnd: 'event:commandEnd',
-  eventCommandLogged: 'event:commandLogged',
-  eventUpdateAvailable: 'event:updateAvailable',
-} as const;
-
-export type ChannelName = (typeof CHANNELS)[keyof typeof CHANNELS];
+import type {
+  AppErrorKind,
+  ConflictSide,
+  InternalRecord,
+  Layout,
+  Preferences,
+  RepositorySettings,
+  Revisions,
+  SliceName,
+  Workspace,
+} from '@feathertree/domain';
 
 // ---------------------------------------------------------------- 結果とエラー
 
@@ -125,14 +38,7 @@ export type ChannelName = (typeof CHANNELS)[keyof typeof CHANNELS];
  * 汎用の種別（cancelled / invalid-path / needs-confirmation / internal 等）は
  * 土台の BaseErrorKind を合併して使う。
  */
-export type FtErrorKind =
-  | BaseErrorKind
-  | 'git-not-found'
-  | 'git-failed'
-  | 'not-a-repository'
-  | 'no-session'
-  | 'diff-stale'
-  | 'too-many-paths';
+export type FtErrorKind = BaseErrorKind | AppErrorKind;
 
 export type FtErrorDto = BaseErrorDto<FtErrorKind>;
 
@@ -201,56 +107,23 @@ export interface GitIdentityRequest {
   readonly email: string | null;
 }
 
-export interface SettingsDto {
-  readonly gitPath: string | null;
-  /**
-   * SSH 秘密鍵（決定 13 の追記）。**リポジトリの絶対パス → 鍵の絶対パス**。
-   * このアプリが実行する git にだけ GIT_SSH_COMMAND として渡る。
-   * 登録の無いリポジトリには何も注入しない。
-   */
-  readonly sshKeyPaths: Readonly<Record<string, string>>;
-  readonly theme: 'classic-dark' | 'classic-light' | 'phoenix-dark' | 'phoenix-light';
-  readonly noRenames: boolean;
-  readonly diffContextLines: number;
-  readonly diffMaxLines: number;
-  readonly logPageSize: number;
-  /** コミットログモードで HEAD から辿れるコミットだけを出すか（#20 の範囲。既定オフ = --all）。 */
-  readonly logCurrentBranchOnly: boolean;
-  /** 「コミット&プッシュ」の前に確認ダイアログを出すか（アプリ全体で 1 つ）。 */
-  readonly confirmCommitAndPush: boolean;
-  /** ペイン領域のモード（決定 27 / 31 / 32 / 33）。core の ViewMode と同じ 6 値。 */
-  readonly viewMode: 'diff' | 'log' | 'stash' | 'stash-list' | 'unity' | 'excel';
-  readonly logDetailHeight: number;
-  readonly commitFileListWidth: number;
-  /** Stash 解放モードの下部（stash 詳細）ペインの高さ（px）。 */
-  readonly stashDetailHeight: number;
-  /** stash 詳細ペインの、左のファイルリストの幅（px）。 */
-  readonly stashFileListWidth: number;
-  /** Unity ペインの、左の Prefab ヒエラルキーの幅（px）。決定 32。 */
-  readonly unityHierarchyWidth: number;
-  /** Excel 差分モードの、左の Excel ファイル一覧の幅（px）。決定 33。 */
-  readonly excelFileListWidth: number;
-  /** Excel ファイル一覧を畳んでいるか（決定 33。ブランチペインの畳みとは別）。 */
-  readonly excelFileListCollapsed: boolean;
-  /** リポジトリタブに現在情報（ブランチ名と HEAD の件名）を出すか（決定 24）。 */
-  readonly tabShowCurrentInfo: boolean;
-  readonly paneWidths: { readonly left: number; readonly center: number; readonly centerRatio: number | null };
-  readonly branchLocalHeight: number;
-  readonly branchPaneCollapsed: boolean;
-  /** リポジトリの絶対パス → ブランチペインで展開中のフォルダ（"local:" / "remote:" 前置き）。 */
-  readonly branchExpanded: Readonly<Record<string, readonly string[]>>;
-  readonly commandLogHeight: number;
-  readonly stagedHeight: number;
-  readonly refocusUpdateMode: 'auto' | 'modal' | 'none';
-  readonly recentRepositories: readonly string[];
-  readonly openRepositories: readonly string[];
+/**
+ * 設定（docs/08-refactor-plan.md 4.9）。項目の定義（型・既定値・上下限）は domain の `settings/definitions.ts` に
+ * 1 つだけあり、main も renderer もそれを使う。ここは名前を付け直すだけ。
+ */
+export type PreferencesDto = Preferences;
+/** レイアウト（モード・畳みの状態・寸法）。renderer のもので、main は保存するだけ。 */
+export type LayoutDto = Layout;
+export type WorkspaceDto = Workspace;
+export type InternalRecordDto = InternalRecord;
+/** リポジトリ別の値（SSH 鍵・ブランチペインの展開）。タブごとに取る。 */
+export type RepositorySettingsDto = RepositorySettings;
 
-  /** 起動時の自動確認（決定 29）。オフなら手動確認のみ。 */
-  readonly checkForUpdates: boolean;
-  /** 最後に確認を試みた時刻（epoch ms）。未確認は null。 */
-  readonly lastUpdateCheckAt: number | null;
-  /** 「この版は通知しない」で選んだバージョン（'x.y.z'）。 */
-  readonly dismissedUpdateVersion: string | null;
+/** `settings.get` / `settings.update` が返すもの。リポジトリ別の値とレイアウトは別の呼び出しで取る。 */
+export interface SettingsViewDto {
+  readonly preferences: PreferencesDto;
+  readonly workspace: WorkspaceDto;
+  readonly internal: InternalRecordDto;
 }
 
 // ---------------------------------------------------------------- セッション
@@ -307,10 +180,18 @@ export interface StatusCountsDto {
   readonly total: number;
 }
 
+/**
+ * セッションの断面ごとの世代（docs/08-refactor-plan.md 4.4。名前と意味は domain の `slices.ts`）。
+ *
+ * 状態を変えうる呼び出しの結果には必ず載る。renderer は前に見た世代と比べて、進んだ断面だけを読み直す。
+ * 同じものが通知（`sessionChanged`）でも届くので、main が自発的に取り直したとき（ウィンドウ復帰）も同じ道で伝わる。
+ */
+export type RevisionsDto = Revisions;
+export type SliceNameDto = SliceName;
+
 export interface SessionStateDto {
   readonly id: string;
-  /** status スナップショットの世代番号。 */
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
   readonly head: HeadInfoDto | null;
   readonly counts: StatusCountsDto;
 }
@@ -338,6 +219,11 @@ export interface StatusSummaryDto {
   readonly counts: StatusCountsDto;
   readonly head: HeadInfoDto | null;
   readonly hasSnapshot: boolean;
+  /**
+   * main がいま持っている、断面ごとの世代。renderer は起動直後やタブを見せたときにここから世代を知る
+   * （通知は「進んだこと」しか伝えないので、購読の前に進んだ分はここで追いつく）。
+   */
+  readonly revs: RevisionsDto;
 }
 
 /**
@@ -353,7 +239,7 @@ export type OperationTargetDto =
 export interface OperationResultDto {
   /** 実際に対象となった件数。 */
   readonly affected: number;
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
 export interface CommitRequest {
@@ -363,7 +249,7 @@ export interface CommitRequest {
 
 export interface CommitResultDto {
   readonly oid: string | null;
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
 // ---------------------------------------------------------------- diff / log / branch
@@ -589,7 +475,7 @@ export interface UnityConflictEntryDto {
   readonly auto: 'ours' | 'theirs' | null;
 }
 
-export type UnityConflictSideDto = 'ours' | 'theirs';
+export type UnityConflictSideDto = ConflictSide;
 
 /** GameObject 単位の解消の書き出し（画面の「適用」）。本文は送らない（main が index の段から組み立てる）。 */
 export interface UnityResolveRequestDto {
@@ -599,7 +485,7 @@ export interface UnityResolveRequestDto {
 }
 
 export interface UnityResolveResultDto {
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
 export type UnityRowStateDto = 'same' | 'changed' | 'added' | 'removed';
@@ -726,7 +612,7 @@ export interface ExcelSheetConflictDto {
   readonly blocked: readonly { readonly row: number; readonly col: number; readonly reason: ExcelBlockReasonDto }[];
   /**
    * 両方を採用（相手側の行の挿入になる）を採れないシートなら、その理由（docs/07 7.2）。省略・null は採れる。
-   * 形は @feathertree/conflict-plan の ConflictTargets と同じ（renderer はそのまま渡す）。
+   * 形は @feathertree/domain の ConflictTargets と同じ（renderer はそのまま渡す）。
    */
   readonly bothBlocked?: ExcelBlockReasonDto | null;
 }
@@ -763,7 +649,7 @@ export interface ExcelConflictDto {
   readonly fingerprint: string;
 }
 
-export type ExcelConflictSideDto = 'ours' | 'theirs';
+export type ExcelConflictSideDto = ConflictSide;
 
 /** 両方を採用するときの並び（git の ours → theirs / theirs → ours）。docs/07 7.2。 */
 export type ExcelBothOrderDto = 'ours-theirs' | 'theirs-ours';
@@ -802,7 +688,7 @@ export interface ExcelResolveRequestDto {
 }
 
 export interface ExcelResolveResultDto {
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
 /** 罫線 1 辺（決定 33 の M2）。style は SpreadsheetML の線の種類（thin / medium / dashed …）。 */
@@ -839,16 +725,35 @@ export interface ExcelCellStyleDto {
 export type ExcelRowStateDto = 0 | 1 | 2 | 3;
 
 /**
- * シート 1 枚の幾何（決定 33）。**新旧で同一**なので、左右のグリッドはこれ 1 つで描く。
+ * シート 1 枚の幾何のうち、側ごとに違うもの（決定 33）。グリッドは「どちらの側か」を 1 つ受け取って
+ * `layout[side]` を読む（側ごとの値を `oldX` / `newX` の組で持たない）。
+ */
+export interface ExcelSheetSideLayoutDto {
+  /** 揃えた行ごとの、その側のシートの行番号（0 始まり。無い側は -1）。 */
+  readonly row: readonly number[];
+  /** 結合セル（揃えた座標）。r1, c1, r2, c2 の 4 つ組の並び。 */
+  readonly merges: readonly number[];
+  /** 書式の表（cellXfs の添字で引く。M2）。書式の部品が無いブックは空。 */
+  readonly styles: readonly ExcelCellStyleDto[];
+  /** 既定のフォントの大きさ（pt）。 */
+  readonly defaultFontPt: number;
+  /** 揃えた行ごとの、その側の行の書式（無ければ -1）。セルの無い位置に効く。 */
+  readonly rowStyle: readonly number[];
+  /** 列ごとの、その側の列の書式（無ければ -1）。行の書式もセルも無い位置に効く。 */
+  readonly colStyle: readonly number[];
+}
+
+/**
+ * シート 1 枚の幾何（決定 33）。**行の高さ・列の幅は新旧で同一**なので、左右のグリッドはこれ 1 つで描く。
  * 行の添字はすべて「揃えた行」の添字。
+ *
+ * 非表示の印（rowHidden / colHidden）は側ごとに分けずビットで持つ。隠すか・印を付けるかは
+ * 「両側で非表示か」「どちらかで非表示か」と両側を合わせて決めるため（renderer の lib/excelGrid.ts）。
  */
 export interface ExcelSheetLayoutDto {
   readonly token: string;
   readonly sheet: number;
   readonly rowCount: number;
-  /** 揃えた行ごとの、その側のシートの行番号（0 始まり。無い側は -1）。 */
-  readonly oldRow: readonly number[];
-  readonly newRow: readonly number[];
   readonly rowState: readonly number[];
   readonly rowHeight: readonly number[];
   /** bit0 = 旧側で非表示、bit1 = 新側で非表示。 */
@@ -856,24 +761,12 @@ export interface ExcelSheetLayoutDto {
   readonly colCount: number;
   readonly colWidth: readonly number[];
   readonly colHidden: readonly number[];
-  /** 結合セル（揃えた座標）。r1, c1, r2, c2 の 4 つ組の並び。 */
-  readonly oldMerges: readonly number[];
-  readonly newMerges: readonly number[];
   /** 状態が同じでない揃えた行（前後の変更への移動用）。 */
   readonly changedRows: readonly number[];
   readonly frozen: { readonly rows: number; readonly cols: number } | null;
-  /** 側ごとの書式の表（cellXfs の添字で引く。M2）。書式の部品が無いブックは空。 */
-  readonly oldStyles: readonly ExcelCellStyleDto[];
-  readonly newStyles: readonly ExcelCellStyleDto[];
-  /** 側ごとの既定のフォントの大きさ（pt）。 */
-  readonly oldDefaultFontPt: number;
-  readonly newDefaultFontPt: number;
-  /** 揃えた行ごとの、その側の行の書式（無ければ -1）。セルの無い位置に効く。 */
-  readonly oldRowStyle: readonly number[];
-  readonly newRowStyle: readonly number[];
-  /** 列ごとの、その側の列の書式（無ければ -1）。行の書式もセルも無い位置に効く。 */
-  readonly oldColStyle: readonly number[];
-  readonly newColStyle: readonly number[];
+  /** 未マージのときは old = 自分側（ours）、new = 相手側（theirs）。決定 34。 */
+  readonly old: ExcelSheetSideLayoutDto;
+  readonly new: ExcelSheetSideLayoutDto;
 }
 
 export interface ExcelRowSideDto {
@@ -1020,7 +913,7 @@ export interface StashRefDto {
  * （どの操作でも一覧は必ず変わりうるので、載せないと必ず 2 回目の IPC が要る）。
  */
 export interface StashResultDto {
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
   readonly stashes: readonly StashEntryDto[];
 }
 
@@ -1044,17 +937,12 @@ export interface BranchDto {
   readonly subject: string;
 }
 
+/**
+ * ブランチの切替の結果。リモートにだけあるブランチへ切り替えたとき（ローカルの追跡ブランチが新しくできる）は、
+ * ブランチ一覧（対応表 #3）も取り直すので `revs.branches` が進む。renderer は世代を見て読み直す。
+ */
 export interface BranchSwitchResultDto {
-  readonly statusSeq: number;
-  /**
-   * 切替に伴ってブランチ一覧（対応表 #3）も取り直したかどうか。
-   *
-   * 真になるのは、リモートにだけあるブランチへ切り替えたとき（git の DWIM が
-   * ローカル追跡ブランチを新しく作る）。**その判定は main が自分の一覧で行う**ので、
-   * renderer はこの値を見てブランチペインを読み直すかどうかだけを決める。
-   * 偽のときに読み直しても main のスナップショットは切替前のままで、IPC が無駄に増える。
-   */
-  readonly branchesRefreshed: boolean;
+  readonly revs: RevisionsDto;
 }
 
 export interface BranchCreateRequest {
@@ -1063,20 +951,20 @@ export interface BranchCreateRequest {
 }
 
 export interface BranchCreateResultDto {
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
 export interface BranchMergeResultDto {
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
 export interface BranchDeleteResultDto {
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
-/** リモート操作（対応表 #22〜#25）の結果。マージと同じく世代番号だけを返す。 */
+/** リモート操作（対応表 #22〜#25）の結果。マージと同じく世代だけを返す。 */
 export interface RemoteResultDto {
-  readonly statusSeq: number;
+  readonly revs: RevisionsDto;
 }
 
 export interface PushRequest {
@@ -1175,28 +1063,31 @@ export interface CommandLogEntryDto {
   readonly seq: number;
   readonly at: string;
   readonly cwd: string;
+  /** 実際に渡した引数そのもの（前置オプションを含む。URL の資格情報だけは伏せてある）。 */
   readonly args: readonly string[];
+  /** 短い見出し（`['stash', 'push']` など）。git ではない作業の記録には無い（args が見出しを兼ねる）。 */
+  readonly label?: readonly string[];
   readonly exitCode: number;
+  /**
+   * 終了コードは 0 でないが、失敗ではない（設定の「一致なし」、その版に無い blob など）。
+   * 真のものは失敗として見せない。
+   */
+  readonly benign?: boolean;
   readonly elapsedMs: number;
   readonly stderr?: string;
   /** どのタブの実行か。タブに属さない実行（セッションが立つ前のクローン）は null。 */
   readonly sessionId: string | null;
 }
 
+/**
+ * セッションの断面の世代が進んだ（操作・更新 1 つにつき 1 回）。
+ * renderer の呼び出しの結果としても同じ世代が返るので、2 度受け取っても同じ世代なら何もしなくてよい。
+ */
 export interface SessionChangedEvent {
   readonly sessionId: string;
-  readonly change: 'status' | 'branches' | 'remotes' | 'log';
-  readonly statusSeq: number;
-}
-
-/**
- * 進捗の行（git の stderr を CR / LF で切ったもの）。docs/01-architecture.md 6 章。
- * fetch / push / ブランチ切替の進捗のための型で、今は送り手がいない（クローンは CloneProgressEvent）。
- */
-export interface ProgressEvent {
-  readonly sessionId: string;
-  readonly opId: string;
-  readonly line: string;
+  readonly revs: RevisionsDto;
+  /** この通知で世代が進んだ断面。 */
+  readonly changed: readonly SliceNameDto[];
 }
 
 /** クローンの進捗。段階表のスナップショットを丸ごと送る（main で 200ms に間引く）。 */
@@ -1213,8 +1104,15 @@ export interface CommandStartEvent {
   readonly sessionId: string;
   /** 開始と終了を突き合わせる識別子。 */
   readonly opId: string;
-  /** コマンドログと同じ短いラベル。 */
+  /** コマンドログと同じ短い見出し（実際の引数ではない）。 */
   readonly args: readonly string[];
+  /** git の実行なら読み取りか書き込みか。git ではない作業（作業ツリーの直接読み書き）では無い。 */
+  readonly kind?: 'read' | 'write';
+  /**
+   * タブの読み込み帯の扱い。`view` は選択やスクロールに伴う読み取り（帯を出さない）、`state` はそれ以外。
+   * git の実行なら記述子のもの、git ではない作業（作業ツリーの直接読み書き）なら読むだけかどうかで決まる。
+   */
+  readonly activity?: 'view' | 'state';
 }
 
 export interface CommandEndEvent {
@@ -1246,291 +1144,4 @@ export interface UpdateStateDto {
 /** 起動時の自動確認で新版が見つかったときの通知。renderer 準備前に届いた分は updateGetState で取り直す。 */
 export interface UpdateAvailableEvent {
   readonly version: string;
-}
-
-// ---------------------------------------------------------------- 公開 API
-
-/** preload が contextBridge で renderer に公開する API の形。 */
-export interface FeatherTreeBridge {
-  appGetInfo(): Promise<Result<AppInfoDto>>;
-  appGetEnvironment(): Promise<Result<EnvironmentDto>>;
-
-  settingsGet(): Promise<Result<SettingsDto>>;
-  settingsUpdate(patch: Partial<SettingsDto>): Promise<Result<SettingsDto>>;
-  /**
-   * 設定画面のファイル選択（git.exe / SSH 秘密鍵）。キャンセルなら null。git は動かない。
-   * 選んだだけでは保存しない——保存は settingsUpdate で行う。
-   */
-  dialogPickFile(kind: PickFileKindDto): Promise<Result<string | null>>;
-
-  /**
-   * 対応表 #42（→ 必要なら #43）: そのリポジトリのコミット情報を読む。
-   * ローカルに無い項目は全体設定の値と 'inherited' が返る（設定画面が警告を出す）。
-   */
-  gitConfigGetIdentity(id: string): Promise<Result<GitIdentityDto>>;
-  /**
-   * 対応表 #44: コミット情報を**そのリポジトリの .git/config** に保存する。
-   * 変えるキーだけを送る（null は変更しない）。global / system は書き換えない。
-   *
-   * 保存後に読み直さないので応答は null。書いたキーがローカル値になるのは確実なので、
-   * renderer は手元の状態を進めればよい（git のプロセスを 1 本増やす意味が無い）。
-   */
-  gitConfigSetIdentity(id: string, req: GitIdentityRequest): Promise<Result<null>>;
-
-  /**
-   * そのリポジトリで使う SSH 秘密鍵を設定する（決定 13 の追記）。null で登録を消す。
-   * git は動かない（次に git を実行するときから効く）。
-   * **1 リポジトリずつ**の口にしてあるのは、renderer に辞書ごと書き換えさせないため。
-   */
-  sshSetKey(id: string, keyPath: string | null): Promise<Result<SettingsDto>>;
-
-  /**
-   * リポジトリを開く 2 段階のうちの 1 段目。
-   * フォルダ選択 → 対応表 #1（ルート解決）だけを行い、タブを立てて返す。
-   * 一覧（#2 〜 #4）は取らないので、巨大リポジトリでもすぐ返る。
-   * キャンセルされたら null。
-   */
-  sessionPickAndCreate(): Promise<Result<SessionDto | null>>;
-  /**
-   * 2 段目。対応表 #2 → #3 → #4 を実行する。時間がかかるのはこちら。
-   * renderer は 1 段目でタブを立ててアクティブにしてから呼ぶ
-   * （そうしないと実行中の git がコマンドバーに映らない）。
-   * 既に読み込み済みなら git を 1 度も実行しない。
-   */
-  sessionLoad(id: string): Promise<Result<null>>;
-  /** 1 段目と 2 段目をまとめて行う。UI からは使わない（テストと将来の CLI 用）。 */
-  sessionOpen(root: string): Promise<Result<SessionDto>>;
-  /** クローンの保存先（親フォルダ）を選ぶ。キャンセルされたら null。git は動かない。 */
-  clonePickDirectory(): Promise<Result<string | null>>;
-  /**
-   * クローンしてタブを立てる。対応表 #37〜#41 → #1 で、sessionPickAndCreate と同じ「1 段目」。
-   * 実行中は event:cloneProgress で段階表が届く。同時に 1 本だけ（実行中に呼ぶと internal エラー）。
-   * git の失敗・中止は ok: true の結果（result: failed / partial）で返る。ok: false は入力検証の違反だけ。
-   * 一覧（#2 〜 #4）は取らないので、renderer は session が立っていればタブを立ててから sessionLoad を呼ぶ。
-   */
-  sessionCloneAndCreate(req: CloneRequest): Promise<Result<CloneOutcomeDto>>;
-  /** 実行中のクローンを中止する。実行中でなければ何もしない。 */
-  cloneCancel(): Promise<Result<null>>;
-  sessionList(): Promise<Result<SessionListDto>>;
-  sessionActivate(id: string): Promise<Result<null>>;
-  sessionClose(id: string): Promise<Result<null>>;
-  sessionRefresh(id: string, scope: RefreshScope): Promise<Result<SessionStateDto>>;
-  sessionReorder(order: readonly string[]): Promise<Result<null>>;
-
-  statusGetSummary(id: string): Promise<Result<StatusSummaryDto>>;
-  statusGetPage(id: string, req: StatusPageRequest): Promise<Result<StatusPageDto>>;
-
-  stage(id: string, target: OperationTargetDto): Promise<Result<OperationResultDto>>;
-  unstage(id: string, target: OperationTargetDto): Promise<Result<OperationResultDto>>;
-  stageHunks(id: string, req: HunkStageRequest): Promise<Result<OperationResultDto>>;
-  unstageHunks(id: string, req: HunkStageRequest): Promise<Result<OperationResultDto>>;
-  discard(id: string, target: OperationTargetDto, confirmed?: boolean): Promise<Result<OperationResultDto>>;
-  deleteUntracked(
-    id: string,
-    target: OperationTargetDto,
-    confirmed?: boolean,
-  ): Promise<Result<OperationResultDto>>;
-  commit(id: string, req: CommitRequest, confirmed?: boolean): Promise<Result<CommitResultDto>>;
-
-  /** combined の diff は hunk 単位で操作できない（hunkStageable は常に false）。 */
-  diffGet(id: string, path: string, side: DiffSideDto): Promise<Result<FileDiffDto | null>>;
-  /**
-   * 未マージファイルのコンフリクトマーカーを読む。**git は 1 度も動かない**
-   * （`git diff` は未マージに結合 diff を出すだけでマーカーの中身を返さないため、
-   * 作業ツリーのファイルを直接読む。未追跡ファイルの diff と同じ考え方）。
-   *
-   * 作業ツリーにファイルが無ければ（削除との衝突）null。
-   */
-  conflictGet(id: string, path: string): Promise<Result<ConflictFileDto | null>>;
-  /**
-   * 衝突 1 件を採用して作業ツリーへ書き戻す。**git は 1 度も動かない。**
-   *
-   * インデックスには触れないので、解決済みにするには利用者がステージする（素の git と同じ手順）。
-   * 書く直前にファイルを読み直し、指紋が食い違えば `diff-stale` で断る。
-   */
-  conflictResolve(id: string, req: ConflictResolveRequest): Promise<Result<ConflictResolveResultDto>>;
-  /**
-   * Unity モードのヒエラルキー（決定 32）。
-   *
-   * **ヒエラルキーだけを返し、プロパティの表は含めない。** 全ノードの全行を 1 回で
-   * 送ると 20MB のシーンで 100MB 超の構造化クローンになり、同期処理なので画面が数秒止まる。
-   * ツリーだけなら 2 万ノードで 1.6MB 程度に収まる。
-   *
-   * `.prefab` / `.unity` 以外や、バイナリシリアライズでも**エラーにはしない**。
-   * `format` にその旨が入るので、画面は案内を出す。
-   */
-  unityGetView(id: string, path: string, staged: boolean): Promise<Result<UnityViewDto>>;
-  /** 選んだ 1 ノードのプロパティ表。ここで初めて本体のパースが走る。 */
-  unityGetNode(
-    id: string,
-    path: string,
-    staged: boolean,
-    nodeId: string,
-  ): Promise<Result<UnityNodeDetailDto | null>>;
-  /**
-   * リポジトリ内の `*.meta` を走査して guid -> スクリプト名 / Prefab 名の索引を作る（要件 11）。
-   *
-   * **git は 1 プロセスも起動しない**（Node のファイル走査だけ）。
-   * 巨大プロジェクトでは数千ファイルを読むので、**利用者が押したときだけ**呼ぶ。
-   * 1 度作ったらセッションの間は使い回す。
-   */
-  unityIndexScripts(id: string): Promise<Result<UnityScriptIndexDto>>;
-  /**
-   * 未マージの Prefab / シーンを、GameObject 単位の選択で作業ツリーへ書き出す（2026-10-10）。
-   * **git は 0 プロセス。index には触れない**（解決済みにするのは利用者のステージ）。
-   * 作業ツリーを手で編集していたら 'needs-confirmation'（overwrite-conflict-worktree）。
-   */
-  unityResolveConflict(
-    id: string,
-    req: UnityResolveRequestDto,
-    confirmed?: boolean,
-  ): Promise<Result<UnityResolveResultDto>>;
-  /**
-   * Excel ファイルの一覧（決定 33）。status のスナップショットを拡張子で絞るだけで、**git は 0 プロセス**。
-   * `~$` で始まるロックファイルは出さない。
-   */
-  excelListFiles(id: string): Promise<Result<ExcelFileListDto>>;
-  /**
-   * ブックの比較の概要（HEAD ↔ 作業ツリー）。HEAD 側を対応表 #49 で読む（未追跡・新規なら 0 プロセス）。
-   * 同じファイル・同じ status の世代ならキャッシュを返す。側ごとの問題（LFS・パスワード付き・大きすぎる）は
-   * エラーにせず `old` / `new` の state に入れる。**セッションごとに最新の要求だけを生かす**。
-   */
-  excelGetView(id: string, path: string): Promise<Result<ExcelViewDto>>;
-  /** シート 1 枚の幾何。git は 0 プロセス。トークンが古ければ diff-stale。 */
-  excelGetSheet(id: string, token: string, sheet: number): Promise<Result<ExcelSheetLayoutDto>>;
-  /** 揃えた行 start から count 行（最大 256）の中身。git は 0 プロセス。 */
-  excelGetRows(
-    id: string,
-    token: string,
-    sheet: number,
-    start: number,
-    count: number,
-  ): Promise<Result<ExcelRowPageDto>>;
-  /** 値バー用の 1 セルの詳細。git は 0 プロセス。 */
-  excelGetCell(
-    id: string,
-    token: string,
-    sheet: number,
-    row: number,
-    col: number,
-  ): Promise<Result<ExcelCellDetailDto>>;
-  /** 差分モードの行単位比較（C 案）。excelGetView とキャッシュを共有する。 */
-  excelGetRowDiff(id: string, path: string): Promise<Result<ExcelRowDiffDto>>;
-  /**
-   * 未マージの Excel / CSV の採用（決定 34）。作業ツリーへ書き戻すだけで index には触れない。
-   * ファイル単位（ブック）は採る側の段を #49 で読み直す（1 プロセス）。それ以外は git 0。
-   * 作業ツリーが自分側・相手側のどちらとも違う（または確かめられない）ときのファイル単位の採用は 'needs-confirmation'
-   * （overwrite-conflict-worktree）で断り、confirmed で呼び直すと書く。
-   */
-  excelResolveConflict(
-    id: string,
-    req: ExcelResolveRequestDto,
-    confirmed?: boolean,
-  ): Promise<Result<ExcelResolveResultDto>>;
-  logGetPage(id: string, skip: number): Promise<Result<readonly CommitSummaryDto[]>>;
-  /** 対応表 #50: HEAD のメッセージ全文（amend の初期値）。コミットが無ければ null。 */
-  logHeadMessage(id: string): Promise<Result<string | null>>;
-  /** 対応表 #21。マージコミットでは空配列（`git show` の既定）。 */
-  commitGetFiles(id: string, oid: string): Promise<Result<readonly CommitFileChangeDto[]>>;
-  /**
-   * 対応表 #36: コミット内の 1 ファイルの diff。
-   *
-   * 戻りは作業ツリーの diff と同じ `FileDiffDto` を使い回す。**`hunkStageable` は常に false**
-   * （過去のコミットからステージすることはできない）。DTO を分けないのは、
-   * 差分の描画側が同じ形だけを相手にできるようにするため。
-   */
-  commitGetDiff(id: string, oid: string, path: string): Promise<Result<FileDiffDto | null>>;
-  /**
-   * 対応表 #28: stash の一覧。**呼ぶたびに git が 1 回走る**（branchList と違い
-   * main はスナップショットを持たない）。Stash 解放モードに入った瞬間に 1 回だけ呼ぶ。
-   */
-  stashList(id: string): Promise<Result<readonly StashEntryDto[]>>;
-  /**
-   * 対応表 #27: 追跡済みの変更と未追跡ファイルを**すべて** stash に退避する（決定 31）。
-   *
-   * 失敗の理由を問わず、renderer は**失敗時も status と一覧を取り直す**。
-   */
-  stashSave(id: string, message: string): Promise<Result<StashResultDto>>;
-  /**
-   * 対応表 #29 / #30: stash をブランチへ展開する。確認不要。
-   * **`--index` は付けない**ので、戻ってくる変更は未ステージ扱いになる。
-   */
-  stashApply(id: string, req: StashApplyRequest): Promise<Result<StashResultDto>>;
-  /** 対応表 #31: stash を破棄。**不可逆なので確認必須**（決定 16）。 */
-  stashDrop(id: string, stash: StashRefDto, confirmed?: boolean): Promise<Result<StashResultDto>>;
-  /** 対応表 #45: その stash の変更ファイル一覧。参照は oid（番号のずれに巻き込まれない）。 */
-  stashGetFiles(id: string, stash: StashRefDto): Promise<Result<readonly CommitFileChangeDto[]>>;
-  /**
-   * 対応表 #46: stash 内の 1 ファイルの diff。
-   *
-   * 戻りはコミットの diff と同じ `FileDiffDto` を使い回す。**`hunkStageable` は常に false**
-   * （stash から直接ステージすることはできない）。
-   */
-  stashGetDiff(id: string, stash: StashRefDto, path: string): Promise<Result<FileDiffDto | null>>;
-  branchList(id: string): Promise<Result<readonly BranchDto[]>>;
-  branchSwitch(id: string, branchName: string): Promise<Result<BranchSwitchResultDto>>;
-  branchCreate(id: string, req: BranchCreateRequest): Promise<Result<BranchCreateResultDto>>;
-  branchMerge(id: string, branchName: string, confirmed?: boolean): Promise<Result<BranchMergeResultDto>>;
-  /**
-   * 対応表 #16: ローカルブランチの削除（リモートには触れない）。
-   * マージ済みなら確認なしで `-d`。未マージなら 'needs-confirmation'（delete-unmerged-branch）で断り、
-   * confirmed で呼び直すと `-D`。現在のブランチは消せない。
-   */
-  branchDelete(id: string, branchName: string, confirmed?: boolean): Promise<Result<BranchDeleteResultDto>>;
-  /**
-   * 対応表 #51: 試行中のマージを取り消す（`merge --abort`。Unity モード・Excel 差分モードの「マージをキャンセル」）。
-   * 確認が要る（abort-merge）。作業ツリーと index がマージ前に戻るので status を取り直して返す。
-   * 取り消せるマージが無ければ git-failed。
-   */
-  mergeAbort(id: string, confirmed?: boolean): Promise<Result<BranchMergeResultDto>>;
-  /** リモート名の一覧（対応表 #4 の結果のキャッシュ。git は走らない）。 */
-  remoteList(id: string): Promise<Result<readonly string[]>>;
-  remoteFetch(id: string, remote: string): Promise<Result<RemoteResultDto>>;
-  remotePull(id: string): Promise<Result<RemoteResultDto>>;
-  remotePush(id: string, req: PushRequest): Promise<Result<RemoteResultDto>>;
-
-  /**
-   * 実行されうる拡張子（`.exe` 等、判定は `isExecutableFileName`）のときだけ、
-   * main が `confirmed` を求める（`needs-confirmation`）。それ以外は無確認で開く（脆弱性診断 §5）。
-   */
-  shellOpenPath(id: string, path: string, confirmed?: boolean): Promise<Result<void>>;
-  shellShowInFolder(id: string, path: string): Promise<Result<void>>;
-  /**
-   * リポジトリを外部ターミナルで開く（決定 26）。
-   * パスを渡さないのは意図的。**どこを開くかは main が持つセッションから決める**。
-   */
-  shellOpenTerminal(id: string): Promise<Result<void>>;
-
-  commandLogRecent(limit: number): Promise<Result<readonly CommandLogEntryDto[]>>;
-
-  /**
-   * 直近の確認結果を取り直す（決定 29）。
-   * 起動時の自動確認は renderer の準備前に終わることがあるので、
-   * onUpdateAvailable の取りこぼしに備えてここで取り直せるようにしてある。
-   */
-  updateGetState(): Promise<Result<UpdateStateDto>>;
-  /** 手動確認。24 時間の間引きと dismissed を無視して確認し、結果を返す。 */
-  updateCheckNow(): Promise<Result<UpdateStateDto>>;
-  /**
-   * ダウンロードページ（GitHub の releases タグページ）を既定のブラウザで開く。
-   * URL や tag は渡さない——main が保持している検証済みの tag から組み立てる。
-   */
-  updateOpenReleasePage(): Promise<Result<void>>;
-  /** 「この版は通知しない」。現在通知中の版を dismissedUpdateVersion に保存する。 */
-  updateDismiss(): Promise<Result<void>>;
-
-  /** 購読解除用の関数を返す。 */
-  onSessionChanged(listener: (event: SessionChangedEvent) => void): () => void;
-  onProgress(listener: (event: ProgressEvent) => void): () => void;
-  onCloneProgress(listener: (event: CloneProgressEvent) => void): () => void;
-  onFocusRefreshPrompt(listener: (event: FocusRefreshPromptEvent) => void): () => void;
-  onCommandStart(listener: (event: CommandStartEvent) => void): () => void;
-  onCommandEnd(listener: (event: CommandEndEvent) => void): () => void;
-  /**
-   * コマンドログに 1 件増えた（全タブ分）。実行ログパネルはこれで増えた分を受け取る
-   * （取り直すきっかけが操作の後に限られていると、表示が古いまま残るため）。
-   */
-  onCommandLogged(listener: (entry: CommandLogEntryDto) => void): () => void;
-  /** 起動時の自動確認で新版が見つかった（決定 29）。 */
-  onUpdateAvailable(listener: (event: UpdateAvailableEvent) => void): () => void;
 }

@@ -2,16 +2,16 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { applyHunks, getFileDiff, GitCommandError } from '../src/index.js';
-import { commitAll, createFixture, type Fixture } from './fixture.js';
+import { commitAll, createRepo, type TestRepo } from '@feathertree/testkit';
 
 const LF = String.fromCharCode(10);
 const CRLF = String.fromCharCode(13) + String.fromCharCode(10);
 
 describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
   });
 
   afterEach(async () => {
@@ -224,5 +224,28 @@ describe('hunk / 行の適用 (対応表 #33 / #34)', () => {
 
     const left = await readdir(fx.ctx.tempDir).catch(() => [] as string[]);
     expect(left.filter((f) => f.startsWith('patch-'))).toEqual([]);
+  });
+
+  it('Shift_JIS・CRLF・BOM のファイルの hunk をステージしても、index のバイト列が作業ツリーと一致する', async () => {
+    const bytes = (...parts: (string | number[])[]): Uint8Array =>
+      Uint8Array.from(parts.flatMap((p) => (typeof p === 'string' ? [...Buffer.from(p, 'latin1')] : p)));
+    const BOM = [0xef, 0xbb, 0xbf];
+    // 「表」（0x95 0x5C）・「ポ」（0x83 0x7C）は UTF-8 として読めない並び。文脈は ASCII だけにする
+    const base = bytes(BOM, 'a' + CRLF, 'b' + CRLF, 'c' + CRLF);
+    const edited = bytes(BOM, 'a' + CRLF, [0x95, 0x5c, 0x83, 0x7c], CRLF, 'c' + CRLF);
+    await fx.write('a.txt', base);
+    await commitAll(fx, 'init');
+    await fx.write('a.txt', edited);
+
+    const diff = await getFileDiff(fx.ctx, 'a.txt', 'unstaged', { bytewise: true });
+    expect(diff?.bytewise).toBeDefined();
+    await applyHunks(fx.ctx, diff!, [{ index: 0, lines: null }], 'stage');
+
+    // index と作業ツリーに違いが無い（置換文字が index に入っていれば、ここで差が出る）
+    await fx.run('diff', '--quiet', '--', 'a.txt');
+    // 戻すほうも同じ（index から HEAD の内容へ）
+    const staged = await getFileDiff(fx.ctx, 'a.txt', 'staged', { bytewise: true });
+    await applyHunks(fx.ctx, staged!, [{ index: 0, lines: null }], 'unstage');
+    await fx.run('diff', '--cached', '--quiet', '--', 'a.txt');
   });
 });

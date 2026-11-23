@@ -1,7 +1,12 @@
 <script lang="ts">
+  /*
+   * 作業ツリーのファイル一覧。仮想化の骨格は VirtualList が持ち、
+   * ここは「未取得の行の読み込み」と「横スクロールの幅」と行の描画（FileRow）だけを持つ。
+   */
   import type { FileEntryDto, StatusGroupDto } from '@feathertree/ipc';
-  import { computeWindow, firstMissingIndex } from '@feathertree/base-ui';
+  import { firstMissingIndex, type VirtualWindow } from '@feathertree/base-ui';
   import FileRow from './FileRow.svelte';
+  import VirtualList from './VirtualList.svelte';
 
   interface Props {
     group: StatusGroupDto;
@@ -27,16 +32,11 @@
     onneedpage,
   }: Props = $props();
 
-  const ROW_HEIGHT = 22;
   /** マーカー(12px) + gap(6px) + 左右パディング(8+8px) の見込み。フォント差の誤差に備え少し余裕を持たせる。 */
   const ROW_CHROME = 38;
 
-  let scrollTop = $state(0);
-  let viewportHeight = $state(0);
   let viewportEl = $state<HTMLDivElement | null>(null);
   let contentWidth = $state(0);
-
-  const view = $derived(computeWindow(total, scrollTop, viewportHeight, { rowHeight: ROW_HEIGHT }));
 
   let measureCanvas: HTMLCanvasElement | null = null;
 
@@ -70,81 +70,34 @@
   });
 
   /**
-   * 可視範囲だけを DOM に出す。1 万件でも DOM ノードは 100 個以下
-   * （docs/01-architecture.md 12 章の性能目標）。
+   * 描画範囲に未取得の行が入ったら、その最初の行からページを要求する。
+   * entries を読んでいるので、範囲が同じでも行が差し替われば（タブ切替など）見直す。
    */
-  const visible = $derived(
-    Array.from({ length: Math.max(0, view.endIndex - view.startIndex) }, (_, i) => ({
-      index: view.startIndex + i,
-      entry: entries[view.startIndex + i],
-    })),
-  );
-
-  // 描画範囲に未取得の行が入ったら、その最初の行からページを要求する
-  $effect(() => {
+  function handleRange(view: VirtualWindow): void {
     const missing = firstMissingIndex(entries, view);
     if (missing !== null) onneedpage(missing);
-  });
-
-  function handleScroll(event: Event): void {
-    const target = event.currentTarget as HTMLElement;
-    scrollTop = target.scrollTop;
-    viewportHeight = target.clientHeight;
   }
 </script>
 
-<div
-  class="viewport"
-  role="listbox"
-  aria-label={group}
-  onscroll={handleScroll}
-  bind:clientHeight={viewportHeight}
-  bind:this={viewportEl}
->
-  <div class="spacer" style:height={view.totalHeight + 'px'} style:width={contentWidth + 'px'}>
-    <div class="rows" style:transform={'translateY(' + view.paddingTop + 'px)'}>
-      {#each visible as row (row.index)}
-        {#if row.entry === undefined}
-          <div class="placeholder">読み込み中…</div>
-        {:else}
-          <FileRow
-            entry={row.entry}
-            selected={row.entry.path === selectedPath}
-            multiSelected={multiSelectedPaths.has(row.entry.path)}
-            onselect={(event) => {
-              if (row.entry !== undefined) onselect(row.entry, event, row.index);
-            }}
-            ondblclick={() => {
-              if (row.entry !== undefined) ondblclick(row.entry);
-            }}
-            oncontextmenu={(event) => {
-              if (row.entry !== undefined) oncontextmenu(row.entry, event, row.index);
-            }}
-          />
-        {/if}
-      {/each}
-    </div>
-  </div>
-</div>
+<VirtualList count={total} role="listbox" label={group} {contentWidth} onrange={handleRange} bind:viewport={viewportEl}>
+  {#snippet row(index: number)}
+    {@const entry = entries[index]}
+    {#if entry === undefined}
+      <div class="placeholder">読み込み中…</div>
+    {:else}
+      <FileRow
+        {entry}
+        selected={entry.path === selectedPath}
+        multiSelected={multiSelectedPaths.has(entry.path)}
+        onselect={(event) => onselect(entry, event, index)}
+        ondblclick={() => ondblclick(entry)}
+        oncontextmenu={(event) => oncontextmenu(entry, event, index)}
+      />
+    {/if}
+  {/snippet}
+</VirtualList>
 
 <style>
-  .viewport {
-    flex: 1 1 auto;
-    overflow: auto;
-    min-height: 0;
-  }
-
-  .spacer {
-    position: relative;
-    min-width: 100%;
-  }
-
-  .rows {
-    position: absolute;
-    inset: 0 0 auto 0;
-    will-change: transform;
-  }
-
   .placeholder {
     height: var(--app-metric-row-height);
     padding: 0 8px;

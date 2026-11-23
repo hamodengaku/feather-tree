@@ -17,8 +17,8 @@ import {
   type Workbook,
   type WorkbookComparison,
 } from '../src/index.js';
-import { buildXlsx, type BookSpec, type CellSpec } from './xlsxBuilder.js';
-import { identityInflater } from './zipBuilder.js';
+import { buildXlsx, type BookSpec, type CellSpec } from '@feathertree/testkit/xlsx';
+import { identityInflater } from '@feathertree/testkit/xlsx';
 
 function book(spec: BookSpec): Workbook {
   const r = openWorkbook(buildXlsx(spec), identityInflater);
@@ -223,8 +223,11 @@ describe('幾何・ページ・セル詳細（EA-3 / EA-4）', () => {
     const sheet = cmp.sheets[0];
     if (sheet === undefined) throw new Error('sheet');
     const g = buildGeometry(sheet);
-    expect([...g.oldMerges]).toEqual([2, 0, 3, 1]);
-    expect([...g.newMerges]).toEqual([2, 0, 3, 1]);
+    expect([...g.old.merges]).toEqual([2, 0, 3, 1]);
+    expect([...g.new.merges]).toEqual([2, 0, 3, 1]);
+    // 側ごとの行番号は、揃えた行の対応（比較の oldRow / newRow）と同じもの
+    expect([...g.old.row]).toEqual([...sheet.oldRow]);
+    expect([...g.new.row]).toEqual([...sheet.newRow]);
   });
 
   it('行ページは見えている範囲の表示文字と変わった列を返す', () => {
@@ -313,7 +316,7 @@ describe('レビューで直した境界（2026-09-30）', () => {
     const sheet = cmp.sheets[0];
     if (sheet === undefined) throw new Error('sheet');
     const g = buildGeometry(sheet);
-    expect([...g.newMerges]).toEqual([0, 0, 0, g.colCount - 1]);
+    expect([...g.new.merges]).toEqual([0, 0, 0, g.colCount - 1]);
   });
 
   it('両側に空行が 1 つずつあっても、それを目印にして揃えない', () => {

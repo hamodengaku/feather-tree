@@ -9,22 +9,22 @@
    * スクロールの同期もここが持つ: 片方がスクロールしたら、相手の値が**違うときだけ**代入する
    * （mirrorScroll）。同じ値を代入しても scroll イベントは出ないので、往復で揺れない。
    *
-   * コンフリクトの採り方の規則（印・プレビュー・未決定の数）は @feathertree/conflict-plan の SheetRules を
+   * コンフリクトの採り方の規則（印・プレビュー・未決定の数）は @feathertree/domain の SheetRules を
    * $derived で 1 回だけ作り、セルごとに使い回す（書き込みと同じ規則）。
    *
    * どの状態でも必ず何か出す（白い画面にしない。要件 E7）。
    */
   import { untrack } from 'svelte';
   import { buildOffsets } from '@feathertree/base-ui';
-  import { hasAnyChoice, planIndexOf, planSheet, type EffectiveChoice } from '@feathertree/conflict-plan';
+  import { hasAnyChoice, planIndexOf, planSheet, type EffectiveChoice } from '@feathertree/domain';
   import ExcelConflictBar from '../components/ExcelConflictBar.svelte';
   import ExcelGrid from '../components/ExcelGrid.svelte';
   import ExcelSheetTabs from '../components/ExcelSheetTabs.svelte';
   import ExcelValueBar from '../components/ExcelValueBar.svelte';
   import ExcelPreviewGrid from '../components/ExcelPreviewGrid.svelte';
   import FileContextMenu from '../components/FileContextMenu.svelte';
-  import { app } from '../lib/appState.svelte.js';
-  import { effectiveColWidths, effectiveRowHeights, mirrorScroll, rowHeaderWidth } from '../lib/excelGrid.js';
+  import { shell } from '../state/index.js';
+  import { alignedRowsOf, effectiveColWidths, effectiveRowHeights, mirrorScroll, rowHeaderWidth } from '../lib/excelGrid.js';
   import { inRanges, rulesFor } from '../lib/excelConflict.js';
   import { buildConflictMenu, type ConflictMenuCommand } from '../lib/excelMenu.js';
   import {
@@ -37,19 +37,14 @@
     workbookSummary,
   } from '../lib/excelText.js';
 
-  const ex = app.excel;
-
   /*
-   * モードに入った瞬間・タブを替えた瞬間・一覧でファイルを選んだ瞬間に取りに行く。
-   * ここが唯一の入口なので、**他のモードでいる限り #49 は 1 度も走らない**。
+   * いま見せているタブの Excel 差分の状態（state/excel.svelte.ts の `ExcelStore`）。タブごとにあるので、
+   * タブを替えれば別の状態を指す。
+   *
+   * 取りに行くのは状態層。モードに入った瞬間・タブを替えた瞬間に一覧と選んでいるファイルを取り、
+   * 一覧でファイルを選んだときは `select` がそのまま取る。**他のモードでいる限り #49 は 1 度も走らない**。
    */
-  $effect(() => {
-    void app.activeId;
-    void ex.selectedPath;
-    // ensure() の中で読む状態（読み込み中・ビュー）を依存にしない。依存にすると、取得に失敗したとき
-    // 「読み込み中が終わった」ことで効果が走り直し、失敗し続ける限り取り直しを繰り返す
-    untrack(() => void ex.ensure());
-  });
+  const ex = $derived(shell.repo.excel);
 
   const view = $derived(ex.view);
   const layout = $derived(ex.layout);
@@ -100,7 +95,9 @@
   /** 採り方を 1 つでも決めたら、3 つ目のペインとして出す。 */
   const previewOn = $derived(rules !== null && layout !== null && hasAnyChoice(ex.choices));
   /** 書き込み後の行の並び（書き込みと同じ planSheet）。 */
-  const previewRows = $derived(previewOn && rules !== null && layout !== null ? planSheet(rules, layout).rows : []);
+  const previewRows = $derived(
+    previewOn && rules !== null && layout !== null ? planSheet(rules, alignedRowsOf(layout)).rows : [],
+  );
   const previewIndex = $derived(planIndexOf(previewRows));
 
   /** 上のグリッドで選んだ行へ、プレビューを動かす。 */
@@ -228,7 +225,7 @@
         oneCell === undefined
           ? null
           : { ours: displayAt(oneCell.row, oneCell.col, 'old'), theirs: displayAt(oneCell.row, oneCell.col, 'new') },
-      rowInOurs: oneRow === undefined ? null : (layout.oldRow[oneRow] ?? -1) >= 0,
+      rowInOurs: oneRow === undefined ? null : (layout.old.row[oneRow] ?? -1) >= 0,
       editable: ex.editableCell !== null,
     });
     return items.map((item) => {
@@ -293,7 +290,7 @@
 {/if}
 
 <section class="excel-pane" aria-label="Excel 差分">
-  {#if app.activeId === null}
+  {#if shell.activeId === null}
     <p class="empty">リポジトリを開くと Excel の差分を表示します。</p>
   {:else if ex.selectedPath === null}
     {#if ex.error !== null}
@@ -343,11 +340,11 @@
             <!-- ファイル全体の採用（docs/07 7.0）。削除された側は採れない（削除は差分モードで行う） -->
             <button
               class="adopt {which === 'old' ? 'ours' : 'theirs'}"
-              disabled={app.busy || absent}
+              disabled={shell.busy || absent}
               title={absent
                 ? 'この側ではファイルが削除されています（削除は差分モードで行ってください）'
                 : 'ファイル全体を' + (which === 'old' ? '自分側' : '相手側') + 'の内容にして作業ツリーへ書き込みます'}
-              onclick={() => void app.resolveExcelConflict({ kind: 'file', side: which === 'old' ? 'ours' : 'theirs' })}
+              onclick={() => void ex.resolveConflict({ kind: 'file', side: which === 'old' ? 'ours' : 'theirs' })}
             >
               {which === 'old' ? '自分側を採用' : '相手側を採用'}
             </button>

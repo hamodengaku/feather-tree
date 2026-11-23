@@ -19,7 +19,8 @@ import { openWorkbook } from '../workbook/workbook.js';
 import type { Inflater } from '../zip/reader.js';
 import { cellAddress } from '../sheet/ref.js';
 import { rawSharedStringItems } from './cells.js';
-import { openPackage, ROW_SAFE_RELATIONS, type XlsxPackage } from './package.js';
+import { bookPartOf } from '../opc/workbookParts.js';
+import { openPackage, type XlsxPackage } from './package.js';
 import {
   removeContentTypeOverride,
   removeRelationship,
@@ -116,11 +117,12 @@ function mergeOrThrow(input: XlsxMergeInput): Uint8Array {
   });
 
   // 相手側の共有文字列（<si> の中身）と書式
-  const theirsSstRel = theirs.workbookRels.find((r) => r.type === 'sharedStrings' && r.target !== null);
-  const theirsSstBytes = theirsSstRel?.target == null ? null : theirs.read(theirsSstRel.target);
+  // 部品の探し方は読み取り器と同じ（opc/workbookParts.ts）。共有文字列の添字が読み取り器と食い違わないように
+  const theirsSstPath = bookPartOf(theirs.workbookRels, 'sharedStrings', (path) => theirs.has(path));
+  const theirsSstBytes = theirsSstPath === null ? null : theirs.read(theirsSstPath);
   const sstRaw = theirsSstBytes === null ? [] : rawSharedStringItems(theirsSstBytes);
   const stylesPathOf = (pkg: XlsxPackage): string =>
-    pkg.workbookRels.find((r) => r.type === 'styles' && r.target !== null)?.target ?? 'xl/styles.xml';
+    bookPartOf(pkg.workbookRels, 'styles', (path) => pkg.has(path)) ?? 'xl/styles.xml';
   const oursStylesPath = stylesPathOf(ours);
   const styles = new StyleImporter(ours.read(oursStylesPath), theirs.read(stylesPathOf(theirs)));
 
@@ -142,15 +144,11 @@ function mergeOrThrow(input: XlsxMergeInput): Uint8Array {
       theirsSide = { data: theirsData, sst: input.theirsBook.sst, sstRaw, ctx: theirsCtx(plan.theirsName), styles };
     }
 
-    if (!rowMap.identity) {
-      const unsafe = part.rels.filter((r) => !ROW_SAFE_RELATIONS.has(r.type)).map((r) => r.type);
-      if (unsafe.length > 0) {
-        throw new XlsxMergeError(
-          `シート「${part.name}」は行のずらし方が分からない部品（${unsafe.join('・')}）を持つため、行の挿入・削除はできません。`,
-        );
-      }
-    }
-
+    /*
+     * 行のずらし方が分からない部品を持つシートの行を動かしてよいかは、ここでは調べ直さない。
+     * 「相手側を採れない所」の判定は conflict/targets.ts の 1 か所で、そこで採れないとされた所に相手側が
+     * 選ばれていれば、core が書き出し器を呼ぶ前に断る（docs/07 3.2・6 章の 3）。
+     */
     const cells: WrittenCell[] = [];
     const next = rewriteSheet({
       xml,

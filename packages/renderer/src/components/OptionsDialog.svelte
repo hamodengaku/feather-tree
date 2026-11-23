@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
   import OptionsEnvironmentTab from './OptionsEnvironmentTab.svelte';
   import OptionsGitTab from './OptionsGitTab.svelte';
   import OptionsSshTab from './OptionsSshTab.svelte';
   import OptionsFeatherTreeTab from './OptionsFeatherTreeTab.svelte';
+  import Modal from './Modal.svelte';
 
   interface Props {
     open: boolean;
@@ -61,16 +62,19 @@
 </script>
 
 <!--
-  「不透明な板」= このダイアログ本体（.dialog、background: var(--app-bg-surface) で不透明）。
-  半透明なのは背後の .backdrop だけ。ConfirmDialog.svelte と同じ作り。
+  「不透明な板」= このダイアログ本体（Modal の板、background: var(--app-bg-surface) で不透明）。
+  半透明なのは背後の幕だけ。器はほかのダイアログと同じ Modal。
 
   設定は選んだ時点で即時反映する（保存ボタンは無い）。
   **唯一の例外が Git タブのコミット情報**で、あれはユーザーの .git/config を書き換えるため
   明示の保存ボタンを置いてある（決定 13 の追記、「やらないこと」の明示ボタン例外）。
 -->
 {#if open}
-  <div class="backdrop" role="presentation" onclick={onclose}></div>
-  <div class="dialog" role="dialog" aria-labelledby="options-title">
+  <!--
+    高さは max-height ではなく height で固定する。
+    タブごとに中身の量が違うので、伸縮を許すと切り替えるたびに枠が跳ねて読みにくい。
+  -->
+  <Modal labelledby="options-title" width="min(720px, 92vw)" height="min(760px, 88vh)" column onbackdrop={onclose}>
     <h2 id="options-title">設定</h2>
 
     <div class="tabs" role="tablist" aria-label="設定の分類">
@@ -83,7 +87,7 @@
           aria-selected={tab === t.id}
           tabindex={tab === t.id ? 0 : -1}
           class:active={tab === t.id}
-          title={t.id === 'app' && app.hasUpdateAvailable ? '新しいバージョンがあります' : undefined}
+          title={t.id === 'app' && shell.hasUpdateAvailable ? '新しいバージョンがあります' : undefined}
           onclick={() => (tab = t.id)}
           onkeydown={(e) => onTabKeydown(e, i)}
         >
@@ -93,7 +97,7 @@
             ここまで辿れるようにする。ActivityBar のバッジと同じく装飾に留め、
             確定情報は title とタブの中に置く。
           -->
-          {#if t.id === 'app' && app.hasUpdateAvailable}
+          {#if t.id === 'app' && shell.hasUpdateAvailable}
             <span class="badge" aria-hidden="true"></span>
           {/if}
         </button>
@@ -101,7 +105,7 @@
     </div>
 
     <!--
-      パネルは高さ固定の .dialog の中で唯一伸び縮みする要素。
+      パネルは高さ固定の板の中で唯一伸び縮みする要素。
       tabindex="0" はキーボードだけで中身をスクロールできるようにするため。
     -->
     <div
@@ -125,38 +129,10 @@
     <div class="actions">
       <button onclick={onclose}>閉じる</button>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--app-layer-modal-backdrop);
-    background: rgb(0 0 0 / 45%);
-  }
-
-  /*
-    高さは max-height ではなく height で固定する。
-    タブごとに中身の量が違うので、伸縮を許すと切り替えるたびに枠が跳ねて読みにくい。
-  */
-  .dialog {
-    position: fixed;
-    z-index: var(--app-layer-modal);
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    display: flex;
-    flex-direction: column;
-    width: min(720px, 92vw);
-    height: min(760px, 88vh);
-    padding: 18px 20px;
-    background: var(--app-bg-surface);
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
-  }
-
   h2 {
     flex: 0 0 auto;
     margin: 0 0 12px;

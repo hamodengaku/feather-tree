@@ -2,7 +2,8 @@
 // Electron を一切知らない純 Node のパッケージなので、CLI やテストから直接叩ける。
 //
 // ここに公開する操作は docs/02-git-command-map.md の対応表と 1:1 で対応する。
-// 表に無い git 呼び出しを追加してはならない。
+// git の呼び出しは commands/ の記述子（execution/descriptor.ts）からしか組み立てられず、
+// 対応表はその記述子から生成する（scripts/gen-git-map.mjs）。
 
 export * from './model/types.js';
 
@@ -16,8 +17,27 @@ export {
 } from './execution/errors.js';
 
 export { DIFF_EXTRA, READ_PREFIX, WRITE_PREFIX } from './execution/gitEnvironment.js';
-export { commandFor } from './execution/gitCommand.js';
-export type { CommandOptions } from './execution/gitCommand.js';
+export { gitCommand, listGitMapRows } from './execution/descriptor.js';
+export type {
+  GitCommandDescriptor,
+  GitCommandSpec,
+  GitMapRow,
+  InvocationContext,
+  InvocationOptions,
+  TimeoutClass,
+} from './execution/descriptor.js';
+export type {
+  GitActivity,
+  GitCommandKind,
+  GitCommandMeta,
+  GitObserver,
+  GitRunEvent,
+  GitRunOutcome,
+} from './execution/observation.js';
+export { classifyGitFailure, classifyGitText } from './execution/failure.js';
+export type { GitFailureReason } from './execution/failure.js';
+export { readWorktreeFile, writeWorktreeFile } from './execution/worktreeFile.js';
+export type { WorktreeRead, WorktreeReadOptions, WorktreeWriteOptions } from './execution/worktreeFile.js';
 export { runGitStream, runGitText, runGitWithProgress } from './execution/spawnGit.js';
 export type { ChunkSink, GitCommand, GitExit } from './execution/spawnGit.js';
 export { killTree } from './execution/killTree.js';
@@ -37,17 +57,19 @@ export type { DiffParseOptions } from './parsing/diff.js';
 export {
   blockRanges,
   buildConflictFile,
-  joinLines,
-  parseConflictMarkers,
+  hasConflictMarkers,
+  lineBodyEnd,
+  lineText,
   resolveConflictBlock,
-  splitLines,
+  scanConflictMarkers,
 } from './parsing/conflict.js';
-export type { ConflictParse, ConflictViewOptions, TextLine } from './parsing/conflict.js';
+export type { ConflictScan, ConflictViewOptions } from './parsing/conflict.js';
 export { buildHunkPatch, canBuildPatch, hunkAllowsLineSelection, PatchBuildError } from './parsing/patch.js';
 export type { BuiltPatch, HunkPick, PatchDirection, PatchRefusal } from './parsing/patch.js';
 
 export type { GitContext } from './commands/context.js';
 export { getGitVersion, listRemotes, resolveRepository } from './commands/repository.js';
+export type { GitVersionContext } from './commands/repository.js';
 export { getStatus } from './commands/status.js';
 export type { StatusOptions } from './commands/status.js';
 export {
@@ -91,13 +113,12 @@ export {
   pushStash,
 } from './commands/stash.js';
 export type { StashDiffOptions } from './commands/stash.js';
-export { readConflictFile, readConflictText, writeConflictText } from './commands/conflict.js';
+export { conflictFileOf, readConflictFile } from './commands/conflict.js';
 export { applyHunks } from './commands/apply.js';
 export type { ApplyHunksOptions } from './commands/apply.js';
 
 export {
   commit,
-  discardStagedAndWorktree,
   discardWorktree,
   removeUntracked,
   stagePaths,

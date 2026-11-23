@@ -16,28 +16,35 @@ import type { SheetComparison } from './compare.js';
 export const HIDDEN_OLD = 1;
 export const HIDDEN_NEW = 2;
 
+/**
+ * 側ごとの幾何。新旧で違う値（その側の行番号・結合・行と列の書式）は側ごとにまとめる
+ * （描く側は「どちらの側か」を 1 つ受け取って `geometry[side]` を読めば済む）。
+ */
+export interface SheetSideGeometry {
+  /** 揃えた行ごとの、その側のシートの行番号（無い側は -1）。 */
+  readonly row: Int32Array;
+  /** 結合セル（揃えた座標）。r1, c1, r2, c2 の 4 つ組。 */
+  readonly merges: Int32Array;
+  /** 揃えた行ごとの、その側の行の書式（cellXfs の添字。無ければ -1）。 */
+  readonly rowStyle: Int32Array;
+  /** 列ごとの、その側の列の書式（無ければ -1）。 */
+  readonly colStyle: Int32Array;
+}
+
 export interface SheetGeometry {
   readonly rowCount: number;
-  readonly oldRow: Int32Array;
-  readonly newRow: Int32Array;
   readonly rowState: Uint8Array;
   readonly rowHeightPx: Float32Array;
   readonly rowHidden: Uint8Array;
   readonly colCount: number;
   readonly colWidthPx: Float32Array;
   readonly colHidden: Uint8Array;
-  /** 結合セル（揃えた座標）。r1, c1, r2, c2 の 4 つ組。 */
-  readonly oldMerges: Int32Array;
-  readonly newMerges: Int32Array;
   readonly changedRows: Int32Array;
   /** 窓枠の固定（新側を優先）。無ければ null。 */
   readonly frozen: { readonly rows: number; readonly cols: number } | null;
-  /** 揃えた行ごとの、その側の行の書式（cellXfs の添字。無ければ -1）。 */
-  readonly oldRowStyle: Int32Array;
-  readonly newRowStyle: Int32Array;
-  /** 列ごとの、その側の列の書式（無ければ -1）。 */
-  readonly oldColStyle: Int32Array;
-  readonly newColStyle: Int32Array;
+  /** 未マージのときは old = 自分側、new = 相手側（決定 34）。 */
+  readonly old: SheetSideGeometry;
+  readonly new: SheetSideGeometry;
 }
 
 export function buildGeometry(sheet: SheetComparison): SheetGeometry {
@@ -98,24 +105,25 @@ export function buildGeometry(sheet: SheetComparison): SheetGeometry {
     return out;
   };
 
+  const sideOf = (data: SheetData | null, sideRow: Int32Array): SheetSideGeometry => ({
+    row: sideRow,
+    merges: mapMerges(data, sideRow, colCount),
+    rowStyle: rowStyle(data, sideRow),
+    colStyle: colStyle(data),
+  });
+
   return {
     rowCount,
-    oldRow: sheet.oldRow,
-    newRow: sheet.newRow,
     rowState: sheet.rowState,
     rowHeightPx: rowHeight,
     rowHidden,
     colCount,
     colWidthPx: colWidth,
     colHidden,
-    oldMerges: mapMerges(oldData, sheet.oldRow, colCount),
-    newMerges: mapMerges(newData, sheet.newRow, colCount),
     changedRows: sheet.changedRows,
     frozen: newData?.frozen ?? oldData?.frozen ?? null,
-    oldRowStyle: rowStyle(oldData, sheet.oldRow),
-    newRowStyle: rowStyle(newData, sheet.newRow),
-    oldColStyle: colStyle(oldData),
-    newColStyle: colStyle(newData),
+    old: sideOf(oldData, sheet.oldRow),
+    new: sideOf(newData, sheet.newRow),
   };
 }
 

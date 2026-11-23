@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { app } from '../lib/appState.svelte.js';
+  import { describeIdentityRejection, validateIdentityValue } from '@feathertree/domain';
+  import { shell } from '../state/index.js';
+
+  const repo = $derived(shell.repo);
 
   /*
    * git.exe のパス（決定 7）。
@@ -10,7 +13,7 @@
   let gitPathDraft = $state('');
   let editingGitPath = $state(false);
 
-  const savedGitPath = $derived(app.settings?.gitPath ?? '');
+  const savedGitPath = $derived(shell.preferences?.gitPath ?? '');
   /** 編集中はその文字を、そうでなければ保存済みの値を映す。 */
   const gitPathValue = $derived(editingGitPath ? gitPathDraft : savedGitPath);
 
@@ -19,8 +22,8 @@
     const next = gitPathDraft.trim();
     // 空欄は「自動探索に戻す」と同じ意味にする（null）
     const value = next.length === 0 ? null : next;
-    if (value === (app.settings?.gitPath ?? null)) return;
-    void app.setGitPath(value);
+    if (value === (shell.preferences?.gitPath ?? null)) return;
+    void shell.setGitPath(value);
   }
 
   function onGitPathKeydown(e: KeyboardEvent): void {
@@ -35,7 +38,7 @@
 
   /* ------------------------------------------------ コミット情報（対応表 #42〜#44） */
 
-  const session = $derived(app.sessions.find((s) => s.id === app.activeId) ?? null);
+  const session = $derived(shell.sessions.find((s) => s.id === shell.activeId) ?? null);
 
   /*
    * 読み込みのきっかけは「この Git タブが表示された」と「対象のタブが変わった」の 2 つ。
@@ -43,8 +46,8 @@
    * （＝ダイアログを開いただけでは git を走らせない。環境タブしか見ない人に負担を掛けない）。
    */
   $effect(() => {
-    void app.activeId;
-    void app.loadGitIdentity();
+    void shell.activeId;
+    void repo.refs.loadGitIdentity();
   });
 
   /** 入力中の値。null は「まだ読み込んだ値で初期化していない」。 */
@@ -61,14 +64,14 @@
    * この効果は保存直後にも走る。ここで idle に戻すと「保存しました」が出た次の瞬間に消える。
    */
   $effect(() => {
-    const identity = app.gitIdentity;
+    const identity = repo.refs.gitIdentity;
     nameDraft = identity?.name.value ?? '';
     emailDraft = identity?.email.value ?? '';
   });
 
   /** 対象のリポジトリが変わったら、前のリポジトリの「保存しました」を消す。 */
   $effect(() => {
-    void app.activeId;
+    void shell.activeId;
     saveState = 'idle';
   });
 
@@ -81,20 +84,17 @@
   const emailValue = $derived(emailDraft ?? '');
 
   /**
-   * 保存できるか。**core の validateIdentityValue と同じ規則の写し**
-   * （renderer は core を参照できない層構造のため）。正本は main 側で、
-   * ここを通り抜けても main が同じ理由で拒否する。
+   * 保存できるか。**main が保存の直前に使うのと同じ関数**（domain の validateIdentityValue）で判定する。
+   * 以前はここに規則の写しがあった（docs/08-refactor-plan.md 2 章 D）。
+   *
+   * 空のときの文言だけは入力欄向けにする（main の文言は「空にはできません。削除するには…」という
+   * 保存に失敗したときの説明で、まだ何も打っていない欄に出すには強すぎる）。
    */
   function invalidReason(label: string, value: string): string | null {
-    const text = value.trim();
-    if (text.length === 0) return label + 'を入力してください。';
-    if (text.length > 255) return label + 'が長すぎます（255 文字まで）。';
-    if (text.startsWith('-')) return label + 'を「-」で始めることはできません。';
-    for (let i = 0; i < text.length; i += 1) {
-      const code = text.charCodeAt(i);
-      if (code < 0x20 || code === 0x7f) return label + 'に改行などの制御文字は使えません。';
-    }
-    return null;
+    const checked = validateIdentityValue(value);
+    if (checked.ok) return null;
+    if (checked.reason === 'empty') return label + 'を入力してください。';
+    return describeIdentityRejection(label, checked.reason);
   }
 
   const nameError = $derived(invalidReason('名前', nameValue));
@@ -102,7 +102,7 @@
 
   /** 保存済みの値と違うか（両方同じなら git を動かす必要が無い）。 */
   const dirty = $derived.by((): boolean => {
-    const identity = app.gitIdentity;
+    const identity = repo.refs.gitIdentity;
     if (identity === null) return false;
     const same = (field: { value: string | null; scope: string }, text: string): boolean =>
       field.scope === 'local' && field.value === text.trim();
@@ -115,13 +115,13 @@
 
   /** 全体設定から来ている項目がある＝保存するまでこのリポジトリ固有の設定は無い。 */
   const inherited = $derived.by((): boolean => {
-    const identity = app.gitIdentity;
+    const identity = repo.refs.gitIdentity;
     if (identity === null) return false;
     return identity.name.scope === 'inherited' || identity.email.scope === 'inherited';
   });
 
   const unset = $derived.by((): boolean => {
-    const identity = app.gitIdentity;
+    const identity = repo.refs.gitIdentity;
     if (identity === null) return false;
     return identity.name.scope === 'unset' || identity.email.scope === 'unset';
   });
@@ -129,7 +129,7 @@
   async function save(): Promise<void> {
     if (!canSave) return;
     saveState = 'saving';
-    const done = await app.saveGitIdentity(nameValue.trim(), emailValue.trim());
+    const done = await repo.refs.saveGitIdentity(nameValue.trim(), emailValue.trim());
     saveState = done ? 'saved' : 'idle';
     if (!done) return;
     if (savedTimer !== null) clearTimeout(savedTimer);
@@ -160,8 +160,8 @@
       onblur={commitGitPath}
       onkeydown={onGitPathKeydown}
     />
-    <button onclick={() => void app.pickGitExecutable()}>参照…</button>
-    <button onclick={() => void app.setGitPath(null)} disabled={savedGitPath.length === 0}>
+    <button onclick={() => void shell.pickGitExecutable()}>参照…</button>
+    <button onclick={() => void shell.setGitPath(null)} disabled={savedGitPath.length === 0}>
       自動に戻す
     </button>
   </div>
@@ -169,13 +169,13 @@
   <!-- 指定が効いているかは「今どの git を使っているか」でしか確かめられないので、必ず出す。 -->
   <dl class="detected">
     <dt>現在の指定</dt>
-    <dd>{app.environment?.gitPath ?? '見つかっていません'}</dd>
+    <dd>{shell.environment?.gitPath ?? '見つかっていません'}</dd>
     <dt>バージョン</dt>
-    <dd>{app.environment?.gitVersion ?? '—'}</dd>
+    <dd>{shell.environment?.gitVersion ?? '—'}</dd>
   </dl>
 
-  {#if app.environment?.warning != null}
-    <p class="warning">{app.environment.warning}</p>
+  {#if shell.environment?.warning != null}
+    <p class="warning">{shell.environment.warning}</p>
   {/if}
 </div>
 
@@ -196,7 +196,7 @@
     <p class="note">
       対象のリポジトリがありません。リポジトリを開くと、そのリポジトリのコミット情報を編集できます。
     </p>
-  {:else if app.gitIdentityLoading && app.gitIdentity === null}
+  {:else if repo.refs.gitIdentityLoading && repo.refs.gitIdentity === null}
     <p class="note">読み込み中…</p>
   {:else}
     {#if inherited}

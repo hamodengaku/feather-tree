@@ -15,7 +15,7 @@ export default tseslint.config(
       '*.mjs',
       '*.cjs',
       '*.ts',
-      'packages/{base-contract,base-core,base-electron,git,core,ipc,main,preload}/**/*.ts',
+      'packages/{base-contract,base-core,base-electron,git,core,ipc,main,preload,testkit}/**/*.ts',
     ],
     languageOptions: { globals: globals.node },
   },

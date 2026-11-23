@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { access, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RefreshCoordinator } from '@feathertree/base-core';
+import { repoKey } from '@feathertree/domain';
 import { runClone, type CloneProgressListener, type CloneRunRequest, type CloneRunResult } from '../clone/cloneRunner.js';
 import { gitSshEnv } from '../env/sshCommand.js';
 import { RepositorySession, type SessionDeps } from './repositorySession.js';
@@ -443,7 +444,9 @@ export class SessionManager {
   async requestStatusRefresh(id: string, signal?: AbortSignal): Promise<void> {
     const session = this.#sessions.get(id);
     if (session === undefined) return;
-    await this.#coordinator.request(id, () => session.refreshStatus(signal));
+    await this.#coordinator.request(id, async () => {
+      await session.refresh(['status'], signal);
+    });
   }
 
   /** 「更新」ボタン: #2 → #3 の 2 プロセスまで許可される例外。 */
@@ -451,8 +454,8 @@ export class SessionManager {
     const session = this.#sessions.get(id);
     if (session === undefined) return;
     await this.#coordinator.request(id, async () => {
-      await session.refreshStatus(signal);
-      await session.refreshBranches(signal);
+      // 1 つの仕事として取り直す（変化の通知も 1 回になる）
+      await session.refresh(['status', 'branches'], signal);
     });
   }
 
@@ -467,10 +470,9 @@ export function displayNameOf(root: string): string {
   return last.length > 0 ? last : normalized;
 }
 
+/** 同じリポジトリか。リポジトリ別の設定の鍵（domain の repoKey）と同じ規則で比べる。 */
 function samePath(a: string, b: string): boolean {
-  const norm = (p: string): string =>
-    p.split(String.fromCharCode(92)).join('/').replace(/\/+$/, '').toLowerCase();
-  return norm(a) === norm(b);
+  return repoKey(a) === repoKey(b);
 }
 
 /** 上限を過ぎたら投げる。`promise` 自体は走り続けるので、呼び出し側が別途 abort すること。 */
@@ -488,8 +490,8 @@ function raceTimeout<T>(promise: Promise<T>, timeoutMs: number, makeError: () =>
 }
 
 function reasonOf(err: unknown): RestoreFailureReason {
-  if (err instanceof Error && err.name === 'RestoreTimeoutError') return 'timeout';
-  if (err instanceof Error && err.name === 'BrokenRepositoryError') return 'broken';
+  if (err instanceof RestoreTimeoutError) return 'timeout';
+  if (err instanceof BrokenRepositoryError) return 'broken';
   return 'error';
 }
 

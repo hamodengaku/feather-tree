@@ -1,17 +1,76 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { WRITE_PREFIX } from '../execution/gitEnvironment.js';
+import { runGitChecked } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
 import { withMessageFile, withPathspecFile } from '../execution/pathspecFile.js';
-import { runGitText } from '../execution/spawnGit.js';
 import type { GitContext } from './context.js';
 
 /** Windows のコマンドライン長制限を避けるため、clean に渡すパスを分割する単位。 */
 const CLEAN_CHUNK = 200;
 
-async function runWrite(ctx: GitContext, args: readonly string[], label: readonly string[]): Promise<void> {
-  const { exit } = await runGitText(commandFor(ctx, args), ctx.signal);
-  if (exit.code !== 0) throw new GitCommandError(label, exit.code, exit.stderr);
-}
+/*
+ * ここの記述子はすべて書き込み系（index か作業ツリーを書き換える）。タイムアウトは付けない（区分 `none`）。
+ * パスは一時ファイル経由で渡す（`--pathspec-from-file`。clean だけは非対応なので引数で渡す）。
+ */
+
+const ADD = gitCommand({
+  rows: [
+    {
+      id: 5,
+      title: 'ステージへ追加',
+      command: '`add --pathspec-from-file=<tmp> --pathspec-file-nul` / `add -u --pathspec-from-file=<tmp> --pathspec-file-nul`',
+    },
+  ],
+  kind: 'write',
+  timeout: 'none',
+  args: (file: string, trackedOnly: boolean) => [
+    'add',
+    ...(trackedOnly ? ['-u'] : []),
+    `--pathspec-from-file=${file}`,
+    '--pathspec-file-nul',
+  ],
+  label: (_file: string, trackedOnly: boolean) => ['add', ...(trackedOnly ? ['-u'] : [])],
+});
+
+const RESTORE_STAGED = gitCommand({
+  rows: [{ id: 6, title: 'ステージから戻す', command: '`restore --staged --pathspec-from-file=<tmp> --pathspec-file-nul`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (file: string) => ['restore', '--staged', `--pathspec-from-file=${file}`, '--pathspec-file-nul'],
+  label: () => ['restore', '--staged'],
+});
+
+const RESTORE_WORKTREE = gitCommand({
+  rows: [
+    {
+      id: 7,
+      title: '変更を破棄（追跡済み）',
+      command: '`restore --worktree --pathspec-from-file=<tmp> --pathspec-file-nul`',
+      confirm: '要',
+    },
+  ],
+  kind: 'write',
+  timeout: 'none',
+  args: (file: string) => ['restore', '--worktree', `--pathspec-from-file=${file}`, '--pathspec-file-nul'],
+  label: () => ['restore', '--worktree'],
+});
+
+const CLEAN = gitCommand({
+  rows: [{ id: 9, title: '未追跡ファイルを削除', command: '`clean -f -d -- <paths>`', confirm: '要' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (paths: readonly string[]) => ['clean', '-f', '-d', '--', ...paths],
+  label: () => ['clean', '-f', '-d'],
+});
+
+const COMMIT = gitCommand({
+  rows: [
+    { id: 10, title: 'コミット', command: '`commit --file=<tmp>`' },
+    { id: 11, title: 'コミット修正', command: '`commit --amend --file=<tmp>`', confirm: '要（push 済みなら）' },
+  ],
+  kind: 'write',
+  timeout: 'none',
+  args: (file: string, amend: boolean) => ['commit', `--file=${file}`, ...(amend ? ['--amend'] : [])],
+  label: (_file: string, amend: boolean) => (amend ? ['commit', '--amend'] : ['commit']),
+});
 
 /**
  * 対応表 #5: ステージへ追加。
@@ -29,57 +88,31 @@ export async function stagePaths(
   options: { readonly trackedOnly?: boolean } = {},
 ): Promise<void> {
   if (paths.length === 0) return;
-  const update = options.trackedOnly === true ? ['-u'] : [];
-  await withPathspecFile(ctx.tempDir, paths, (file) =>
-    runWrite(
-      ctx,
-      [...WRITE_PREFIX, 'add', ...update, `--pathspec-from-file=${file}`, '--pathspec-file-nul'],
-      ['add', ...update],
-    ),
-  );
+  const trackedOnly = options.trackedOnly === true;
+  await withPathspecFile(ctx.tempDir, paths, async (file) => {
+    await runGitChecked(ADD.invoke(ctx, [file, trackedOnly]), ctx.signal);
+  });
 }
 
 /** 対応表 #6: ステージから戻す。 */
 export async function unstagePaths(ctx: GitContext, paths: readonly string[]): Promise<void> {
   if (paths.length === 0) return;
-  await withPathspecFile(ctx.tempDir, paths, (file) =>
-    runWrite(
-      ctx,
-      [...WRITE_PREFIX, 'restore', '--staged', `--pathspec-from-file=${file}`, '--pathspec-file-nul'],
-      ['restore', '--staged'],
-    ),
-  );
+  await withPathspecFile(ctx.tempDir, paths, async (file) => {
+    await runGitChecked(RESTORE_STAGED.invoke(ctx, [file]), ctx.signal);
+  });
 }
 
-/** 対応表 #7: 作業ツリーの変更を破棄（不可逆・確認必須）。 */
+/**
+ * 対応表 #7: 作業ツリーの変更を破棄（不可逆・確認必須）。
+ *
+ * ステージ済みも含めて破棄する #8（`restore --staged --worktree`）は 2026-09-19 に廃止した
+ * （core の operations.ts の discard の注記）。記述子も置かない。
+ */
 export async function discardWorktree(ctx: GitContext, paths: readonly string[]): Promise<void> {
   if (paths.length === 0) return;
-  await withPathspecFile(ctx.tempDir, paths, (file) =>
-    runWrite(
-      ctx,
-      [...WRITE_PREFIX, 'restore', '--worktree', `--pathspec-from-file=${file}`, '--pathspec-file-nul'],
-      ['restore', '--worktree'],
-    ),
-  );
-}
-
-/** 対応表 #8: ステージ済みも含めて破棄（不可逆・確認必須）。 */
-export async function discardStagedAndWorktree(ctx: GitContext, paths: readonly string[]): Promise<void> {
-  if (paths.length === 0) return;
-  await withPathspecFile(ctx.tempDir, paths, (file) =>
-    runWrite(
-      ctx,
-      [
-        ...WRITE_PREFIX,
-        'restore',
-        '--staged',
-        '--worktree',
-        `--pathspec-from-file=${file}`,
-        '--pathspec-file-nul',
-      ],
-      ['restore', '--staged', '--worktree'],
-    ),
-  );
+  await withPathspecFile(ctx.tempDir, paths, async (file) => {
+    await runGitChecked(RESTORE_WORKTREE.invoke(ctx, [file]), ctx.signal);
+  });
 }
 
 /**
@@ -103,7 +136,7 @@ export async function removeUntracked(ctx: GitContext, paths: readonly string[])
     if (chunk.length === 0) {
       throw new Error('removeUntracked: empty pathspec for clean（未追跡削除の全削除事故を防ぐ防御）');
     }
-    await runWrite(ctx, [...WRITE_PREFIX, 'clean', '-f', '-d', '--', ...chunk], ['clean', '-f', '-d']);
+    await runGitChecked(CLEAN.invoke(ctx, [chunk]), ctx.signal);
   }
 }
 
@@ -113,21 +146,18 @@ export async function removeUntracked(ctx: GitContext, paths: readonly string[])
  * メッセージは一時ファイル経由で渡す（改行・日本語を安全に扱うため）。
  * フックは無効化しない。フックは「本物の git の挙動」の一部
  * （docs/00-decisions.md やらないこと）。
+ *
+ * **作ったコミットの oid は返さない。** 以前はこの後に `rev-parse HEAD` を打っていたが、
+ * 対応表では #10 は 1 プロセスで、呼び出し側（core）はどのみち直後に #2 を取り直す。
+ * oid はその status の `branch.oid` から読む。
  */
 export async function commit(
   ctx: GitContext,
   message: string,
   options: { readonly amend?: boolean } = {},
-): Promise<string | null> {
+): Promise<void> {
+  const amend = options.amend === true;
   await withMessageFile(ctx.tempDir, message, async (file) => {
-    const args = [...WRITE_PREFIX, 'commit', `--file=${file}`];
-    if (options.amend === true) args.push('--amend');
-    await runWrite(ctx, args, options.amend === true ? ['commit', '--amend'] : ['commit']);
+    await runGitChecked(COMMIT.invoke(ctx, [file, amend]), ctx.signal);
   });
-
-  const { exit, stdout } = await runGitText(
-    commandFor(ctx, ['--no-pager', 'rev-parse', 'HEAD']),
-    ctx.signal,
-  );
-  return exit.code === 0 ? stdout.trim() : null;
 }

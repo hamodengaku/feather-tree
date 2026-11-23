@@ -5,9 +5,10 @@ import {
   type ConflictSide,
   parseUnityFile,
   planConflict,
-  resolvedSide,
   type UnityFile,
 } from '../src/index.js';
+// 書き出し用の側の決め方は層の入口に出していない（画面の採用側は domain が決める）。ここでは実装を直接確かめる
+import { resolvedSide } from '../src/resolve/conflict.js';
 
 /*
  * 未マージの Prefab を GameObject 単位で解消する（決定 32 の未マージ表示の続き）。

@@ -12,7 +12,7 @@ import {
   parseStashList,
   pushStash,
 } from '../src/index.js';
-import { createFixture, type Fixture } from './fixture.js';
+import { createRepo, type TestRepo } from '@feathertree/testkit';
 
 const LF = String.fromCharCode(10);
 const US = String.fromCharCode(0x1f);
@@ -26,10 +26,10 @@ const NUL = String.fromCharCode(0);
  * git 側の挙動が変わったらここが落ちて気づけるようにしてある。
  */
 describe('stash (対応表 #27〜#31、#45、#46)', () => {
-  let fx: Fixture;
+  let fx: TestRepo;
 
   beforeEach(async () => {
-    fx = await createFixture();
+    fx = await createRepo();
     await fx.write('tracked.txt', ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].join(LF) + LF);
     await fx.write('other.txt', 'x' + LF);
     await fx.run('add', '-A');

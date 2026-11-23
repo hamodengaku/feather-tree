@@ -1,6 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { app } from '../lib/appState.svelte.js';
+  import { shell } from '../state/index.js';
+  import Modal from './Modal.svelte';
+
+  const repo = $derived(shell.repo);
 
   let source = $state('');
   let name = $state('');
@@ -20,29 +23,29 @@
    * 入力途中の内容を書き戻さないため。
    */
   $effect(() => {
-    if (!app.createBranchOpen) return;
-    const current = untrack(() => app.currentBranch) ?? '';
+    if (!shell.createBranchOpen) return;
+    const current = untrack(() => repo.refs.currentBranch) ?? '';
     source = current;
     name = dropLastSegment(current);
   });
 
-  const canSubmit = $derived(!app.busy && source.trim().length > 0 && name.trim().length > 0);
+  const canSubmit = $derived(!shell.busy && source.trim().length > 0 && name.trim().length > 0);
 
   async function submit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (!canSubmit) return;
-    await app.createBranch(name.trim(), source.trim(), () => app.closeCreateBranch());
+    if (await repo.refs.createBranch(name.trim(), source.trim())) shell.closeCreateBranch();
   }
 </script>
 
 <!--
   ブランチペインの「＋」から開く。作成は switch -c 1 回で「作成して切替」まで行い、push はしない
   （SessionOperations.createBranch 参照）。
-  失敗時はグローバルなエラー表示（App.svelte の app.error）に任せ、ダイアログは閉じずに再入力させる。
+  失敗時はアプリ全体の失敗表示（shell.report。見える口は実行ログパネルのエラータブ）に任せ、
+  ダイアログは閉じずに再入力させる。
 -->
-{#if app.createBranchOpen}
-  <div class="backdrop" role="presentation" onclick={() => app.closeCreateBranch()}></div>
-  <div class="dialog" role="dialog" aria-labelledby="create-branch-title">
+{#if shell.createBranchOpen}
+  <Modal labelledby="create-branch-title" width="min(400px, 90vw)" onbackdrop={() => shell.closeCreateBranch()}>
     <h2 id="create-branch-title">新しいブランチを作成</h2>
     <form onsubmit={submit}>
       <label class="field">
@@ -56,35 +59,14 @@
       </label>
 
       <div class="actions">
-        <button type="button" onclick={() => app.closeCreateBranch()}>キャンセル</button>
+        <button type="button" onclick={() => shell.closeCreateBranch()}>キャンセル</button>
         <button type="submit" disabled={!canSubmit}>作成</button>
       </div>
     </form>
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--app-layer-modal-backdrop);
-    background: rgb(0 0 0 / 45%);
-  }
-
-  .dialog {
-    position: fixed;
-    z-index: var(--app-layer-modal);
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    width: min(400px, 90vw);
-    padding: 18px 20px;
-    background: var(--app-bg-surface);
-    border: 1px solid var(--app-border-strong);
-    border-radius: var(--app-metric-radius);
-    box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
-  }
-
   h2 {
     margin: 0 0 14px;
     font-size: 15px;

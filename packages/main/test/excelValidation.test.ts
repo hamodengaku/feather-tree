@@ -1,6 +1,6 @@
 import type { SheetComparison } from '@feathertree/core';
 import { describe, expect, it } from 'vitest';
-import { MAX_EDIT_LENGTH, validResolution, validSide } from '../src/handlers/excelValidation.js';
+import { MAX_EDIT_LENGTH, validResolution, validSide } from '../src/features/excelValidation.js';
 
 /*
  * Excel のコンフリクトの採用の入力検証（決定 34）。純関数なので git も session も使わない。

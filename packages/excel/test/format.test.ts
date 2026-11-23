@@ -11,8 +11,8 @@ import {
   openWorkbook,
   serialToParts,
 } from '../src/index.js';
-import { buildXlsx } from './xlsxBuilder.js';
-import { identityInflater } from './zipBuilder.js';
+import { buildXlsx } from '@feathertree/testkit/xlsx';
+import { identityInflater } from '@feathertree/testkit/xlsx';
 
 /*
  * 表示形式（決定 33 の M3）。期待値は日本語版 Excel の表示に合わせてある。

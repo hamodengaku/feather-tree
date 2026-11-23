@@ -1,7 +1,7 @@
-import { commandFor } from '../execution/gitCommand.js';
-import { GitCommandError } from '../execution/errors.js';
-import { READ_PREFIX, WRITE_PREFIX } from '../execution/gitEnvironment.js';
-import { REF_LIST_TIMEOUT_MS, runGitText } from '../execution/spawnGit.js';
+import { commandError, runGitChecked } from '../execution/checked.js';
+import { gitCommand } from '../execution/descriptor.js';
+import { classifyGitFailure } from '../execution/failure.js';
+import { runGitText } from '../execution/spawnGit.js';
 import { parseRefList } from '../parsing/refList.js';
 import type { BranchRef } from '../model/types.js';
 import type { GitContext } from './context.js';
@@ -16,28 +16,72 @@ const FORMAT = [
   '%(contents:subject)',
 ].join('%1f');
 
-/** 対応表 #3: ローカル・リモートのブランチ一覧。 */
-export async function listBranches(ctx: GitContext): Promise<BranchRef[]> {
-  const { exit, stdout } = await runGitText(
-    commandFor(
-      ctx,
-      [...READ_PREFIX, 'for-each-ref', `--format=${FORMAT}`, 'refs/heads', 'refs/remotes'],
-      // 所要時間は ref 数だけで決まる。数千 ref でも数秒なので、60 秒に達したら異常。
-      { timeoutMs: REF_LIST_TIMEOUT_MS },
-    ),
-    ctx.signal,
-  );
-
-  if (exit.code !== 0) throw new GitCommandError(['for-each-ref'], exit.code, exit.stderr);
-  return parseRefList(stdout);
-}
+/** 所要時間は ref 数だけで決まる。数千 ref でも数秒なので、60 秒（区分 `refs`）に達したら異常。 */
+const FOR_EACH_REF = gitCommand({
+  rows: [{ id: 3, title: 'ブランチ一覧の取得', command: '`for-each-ref --format=<下記> refs/heads refs/remotes`' }],
+  kind: 'read',
+  timeout: 'refs',
+  args: () => ['for-each-ref', `--format=${FORMAT}`, 'refs/heads', 'refs/remotes'],
+});
 
 /*
- * ここから下（#12 / #14 / #35）は書き込み系なので**タイムアウトを付けない**。
+ * ここから下（#12 / #14 / #16 / #35 / #47 / #51）は書き込み系なので**タイムアウトを付けない**（区分 `none`）。
  * 作業ツリーの書き換えやマージは、巨大リポジトリでは分単位でかかりうる
  * 「人が待つと決めた操作」であり、途中で打ち切ると中途半端な状態を残す。
  * 中断は利用者の明示的なキャンセル（AbortSignal）だけで行う。
  */
+
+const SWITCH = gitCommand({
+  rows: [{ id: 12, title: 'ブランチ切替', command: '`switch -- <branch>`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (branchName: string) => ['switch', '--', branchName],
+});
+
+const SWITCH_TRACK = gitCommand({
+  rows: [{ id: 47, title: 'リモートブランチをローカルへ取り出して切替', command: '`switch --track -- <remote>/<branch>`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (remoteBranch: string) => ['switch', '--track', '--', remoteBranch],
+  label: () => ['switch', '--track'],
+});
+
+const SWITCH_CREATE = gitCommand({
+  rows: [{ id: 14, title: 'ブランチ作成して切替', command: '`switch -c <name> -- [<start-point>]`' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (name: string, startPoint: string) => ['switch', '-c', name, '--', startPoint],
+  label: () => ['switch', '-c'],
+});
+
+const MERGE = gitCommand({
+  rows: [{ id: 35, title: 'ブランチをマージ', command: '`merge -- <branch>`', confirm: '要' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (branchName: string) => ['merge', '--', branchName],
+});
+
+const MERGE_ABORT = gitCommand({
+  rows: [{ id: 51, title: 'マージを取り消す（コンフリクト中。決定 32・34）', command: '`merge --abort`', confirm: '要' }],
+  kind: 'write',
+  timeout: 'none',
+  args: () => ['merge', '--abort'],
+  label: () => ['merge', '--abort'],
+});
+
+const BRANCH_DELETE = gitCommand({
+  rows: [{ id: 16, title: 'ブランチ削除', command: '`branch -d -- <name>` / 強制は `-D`', confirm: '要（`-D` 時）' }],
+  kind: 'write',
+  timeout: 'none',
+  args: (branchName: string, force: boolean) => ['branch', force ? '-D' : '-d', '--', branchName],
+  label: (_branchName: string, force: boolean) => ['branch', force ? '-D' : '-d'],
+});
+
+/** 対応表 #3: ローカル・リモートのブランチ一覧。 */
+export async function listBranches(ctx: GitContext): Promise<BranchRef[]> {
+  const { stdout } = await runGitChecked(FOR_EACH_REF.invoke(ctx, []), ctx.signal);
+  return parseRefList(stdout);
+}
 
 /**
  * 対応表 #12: ブランチ切替。
@@ -49,11 +93,7 @@ export async function listBranches(ctx: GitContext): Promise<BranchRef[]> {
  * main 側の一覧照合（knownSwitchTarget）と多重防御にする。
  */
 export async function switchBranch(ctx: GitContext, branchName: string): Promise<void> {
-  const { exit } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'switch', '--', branchName]),
-    ctx.signal,
-  );
-  if (exit.code !== 0) throw new GitCommandError(['switch'], exit.code, exit.stderr);
+  await runGitChecked(SWITCH.invoke(ctx, [branchName]), ctx.signal);
 }
 
 /**
@@ -71,11 +111,7 @@ export async function switchBranch(ctx: GitContext, branchName: string): Promise
  * 呼び出し側（main）は一覧を見て、その場合は #12 の通常の切替を選ぶ。
  */
 export async function switchToRemoteBranch(ctx: GitContext, remoteBranch: string): Promise<void> {
-  const { exit } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'switch', '--track', '--', remoteBranch]),
-    ctx.signal,
-  );
-  if (exit.code !== 0) throw new GitCommandError(['switch', '--track'], exit.code, exit.stderr);
+  await runGitChecked(SWITCH_TRACK.invoke(ctx, [remoteBranch]), ctx.signal);
 }
 
 /**
@@ -88,11 +124,7 @@ export async function switchToRemoteBranch(ctx: GitContext, remoteBranch: string
  * （`-c` と名前の間に `--` を割り込ませてはいけない）。
  */
 export async function createBranch(ctx: GitContext, name: string, startPoint: string): Promise<void> {
-  const { exit } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'switch', '-c', name, '--', startPoint]),
-    ctx.signal,
-  );
-  if (exit.code !== 0) throw new GitCommandError(['switch', '-c'], exit.code, exit.stderr);
+  await runGitChecked(SWITCH_CREATE.invoke(ctx, [name, startPoint]), ctx.signal);
 }
 
 /**
@@ -106,12 +138,8 @@ export async function createBranch(ctx: GitContext, name: string, startPoint: st
  * 通常のマージと同じ結果になる。main 側の一覧照合（knownLocalBranch）と多重防御にする。
  */
 export async function mergeBranch(ctx: GitContext, branchName: string): Promise<void> {
-  const { exit, stdout } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'merge', '--', branchName]),
-    ctx.signal,
-  );
   // 競合の説明は stdout に出る（stderr は空）。分類できるよう両方を渡す
-  if (exit.code !== 0) throw new GitCommandError(['merge'], exit.code, exit.stderr, stdout);
+  await runGitChecked(MERGE.invoke(ctx, [branchName]), ctx.signal, { withStdout: true });
 }
 
 /**
@@ -123,8 +151,7 @@ export async function mergeBranch(ctx: GitContext, branchName: string): Promise<
  * 名前を渡さないので `--` は要らない。
  */
 export async function abortMerge(ctx: GitContext): Promise<void> {
-  const { exit, stdout } = await runGitText(commandFor(ctx, [...WRITE_PREFIX, 'merge', '--abort']), ctx.signal);
-  if (exit.code !== 0) throw new GitCommandError(['merge', '--abort'], exit.code, exit.stderr, stdout);
+  await runGitChecked(MERGE_ABORT.invoke(ctx, []), ctx.signal, { withStdout: true });
 }
 
 /** `branch -d` が「未マージ」を理由に断った（`-D` なら消せる）。 */
@@ -146,12 +173,11 @@ export class BranchNotMergedError extends Error {
  * `branchName` の直前に `--` を置く（名前渡しの規則。merge / switch と同じ理由）。
  */
 export async function deleteBranch(ctx: GitContext, branchName: string, force: boolean): Promise<void> {
-  const flag = force ? '-D' : '-d';
-  const { exit } = await runGitText(
-    commandFor(ctx, [...WRITE_PREFIX, 'branch', flag, '--', branchName]),
-    ctx.signal,
-  );
+  const cmd = BRANCH_DELETE.invoke(ctx, [branchName, force]);
+  const { exit } = await runGitText(cmd, ctx.signal);
   if (exit.code === 0) return;
-  if (!force && exit.stderr.includes('not fully merged')) throw new BranchNotMergedError(branchName);
-  throw new GitCommandError(['branch', flag], exit.code, exit.stderr);
+  if (!force && classifyGitFailure(exit.stderr).includes('branch-not-fully-merged')) {
+    throw new BranchNotMergedError(branchName);
+  }
+  throw commandError(cmd, exit);
 }
