@@ -71,6 +71,7 @@ import type {
   StashResultDto,
   StatusPageDto,
   StatusSummaryDto,
+  UnityAnimKeyDetailDto,
   UnityNodeDetailDto,
   UnityResolveResultDto,
   UnityScriptIndexDto,
@@ -210,10 +211,18 @@ const diff = {
   }).returns<ConflictResolveResultDto>(),
 } as const;
 
-/** Unity Prefab 差分（決定 32）。 */
+/** Unity 差分（決定 32）。 */
 const unity = {
   getView: query({ session, path: repoPath, staged: boolean() }).returns<UnityViewDto>(),
   getNode: query({ session, path: repoPath, staged: boolean(), nodeId: string({ max: 1024 }) }).returns<UnityNodeDetailDto | null>(),
+  /** `.anim` の選んだキー 1 つの表（決定 32 の 2026-11-26 追記）。git は動かない（ビューのキャッシュから作る）。 */
+  getKey: query({
+    session,
+    path: repoPath,
+    staged: boolean(),
+    curveId: string({ max: 8192 }),
+    key: int({ min: 0 }),
+  }).returns<UnityAnimKeyDetailDto | null>(),
   /** guid の索引を作る。数千の `.meta` を読むので、利用者が押したときだけ呼ぶ。git は動かない。 */
   indexScripts: command({ session }).returns<UnityScriptIndexDto>(),
   resolveConflict: command(

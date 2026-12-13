@@ -62,6 +62,8 @@ import {
   type SessionDto,
   type StashEntryDto,
   type StashRefDto,
+  type UnityAnimDto,
+  type UnityAnimKeyDetailDto,
   type UnityFormatDto,
   type UnityNodeDetailDto,
   type UnityNodeDto,
@@ -313,6 +315,22 @@ const DEFAULT_UNITY_NODES: readonly UnityNodeDto[] = [
   },
 ];
 
+const DEFAULT_UNITY_ANIM: UnityAnimDto = {
+  summary: {
+    length: { before: '1', after: '1.2' },
+    sampleRate: { before: '30', after: '30' },
+    loop: { before: '1', after: '1' },
+  },
+  // main と同じ並び（イベント → パス → 種別。ルートのパス '' が先頭）
+  curves: [
+    { id: 'event', kind: 'event', path: '', attribute: '', mark: 'added', times: [0.5], marks: 'a' },
+    { id: 'sprite', kind: 'pptr', path: '', attribute: 'm_Sprite', mark: 'same', times: [0], marks: 's' },
+    { id: 'pos', kind: 'position', path: 'Root/Body', attribute: '', mark: 'changed', times: [0, 0.25, 0.5, 1], marks: 'scra' },
+    { id: 'rot', kind: 'rotation', path: 'Root/Body', attribute: '', mark: 'same', times: [0, 1], marks: 'ss' },
+    { id: 'tail', kind: 'scale', path: 'Root/Tail', attribute: '', mark: 'added', times: [0, 0.5], marks: 'aa' },
+  ],
+};
+
 /* ---------------------------------------------------------------- タブ 1 枚ぶんの模型 */
 
 /** main が 1 つのセッションについて持っているもの（の小さな模型）。テストから直接書き換えてよい。 */
@@ -345,6 +363,10 @@ export class FakeRepo {
   unityConflict: UnityViewDto['conflict'] = null;
   readonly unityDetails = new Map<string, UnityNodeDetailDto>();
   unityResolved = 3;
+  /** `.anim`（`unityFormat = 'anim'` のときに出す）。 */
+  unityAnim: UnityAnimDto | null = DEFAULT_UNITY_ANIM;
+  /** `curveId + '@' + key` → キーの表。 */
+  readonly unityKeyDetails = new Map<string, UnityAnimKeyDetailDto>();
 
   /* Excel（決定 33・34） */
   excelFiles: ExcelFileEntryDto[] = [
@@ -410,6 +432,7 @@ export class FakeRepo {
       refusal: this.unityRefusal,
       changedNodeCount: yaml ? this.unityNodes.filter((n) => n.mark !== 'same').length : 0,
       conflict: this.unityConflict,
+      anim: this.unityFormat === 'anim' ? this.unityAnim : null,
     };
   }
 
@@ -957,6 +980,8 @@ export class FakeApi {
 
       'unity.getView': ({ session, path, staged }) => ok(this.repo(session).unityViewFor(path, staged)),
       'unity.getNode': ({ session, nodeId }) => ok(this.repo(session).unityDetails.get(nodeId) ?? null),
+      'unity.getKey': ({ session, curveId, key }) =>
+        ok(this.repo(session).unityKeyDetails.get(curveId + '@' + String(key)) ?? null),
       'unity.indexScripts': ({ session }) => ok({ resolved: this.repo(session).unityResolved }),
       'unity.resolveConflict': (input, later) =>
         succeed('unity.resolveConflict', input, later, { revs: revsOf(input.session) }),

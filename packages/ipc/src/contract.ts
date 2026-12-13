@@ -372,15 +372,17 @@ export interface HunkStageRequest {
   readonly hunks: readonly HunkSelectionDto[];
 }
 
-/* ------------------------------------------------ Unity Prefab 差分（決定 32） */
+/* ------------------------------------------------ Unity 差分（決定 32） */
 
 /**
  * そのファイルを展開できたか。
- *  - `yaml`       … テキストの Unity YAML。ヒエラルキーと表を出す
+ *  - `yaml`       … テキストの Unity YAML（Prefab / シーン）。ヒエラルキーと表を出す
+ *  - `anim`       … テキストの `.anim`。ドープシートを出す（`anim`。決定 32 の 2026-11-26 追記）。
+ *                   未マージなら `anim` が null・`refusal` が `conflict` で、案内だけを出す
  *  - `binary`     … バイナリシリアライズ / LFS のポインタ。「展開できません」
- *  - `not-prefab` … `.prefab` / `.unity` ではない。「Prefab ではありません」
+ *  - `not-prefab` … `.prefab` / `.unity` / `.anim` ではない。案内だけを出す
  */
-export type UnityFormatDto = 'yaml' | 'binary' | 'not-prefab';
+export type UnityFormatDto = 'yaml' | 'anim' | 'binary' | 'not-prefab';
 
 /** ヒエラルキーの印（要件 7）。 */
 export type UnityNodeMarkDto = 'same' | 'changed' | 'added' | 'removed' | 'moved';
@@ -446,6 +448,71 @@ export interface UnityViewDto {
    * 新側は相手側（`:3:`）で、ステージはできない。
    */
   readonly conflict: UnityConflictDto | null;
+  /** `.anim` のドープシートの材料（`format === 'anim'` で読めたときだけ非 null）。 */
+  readonly anim: UnityAnimDto | null;
+}
+
+/* ---------------------------------------- .anim のドープシート（決定 32 の 2026-11-26 追記） */
+
+/** カーブの種別。`event` は `m_Events`、`pptr` はスプライトなどの参照のキー。 */
+export type UnityAnimCurveKindDto = 'event' | 'position' | 'rotation' | 'euler' | 'scale' | 'float' | 'pptr';
+
+export type UnityAnimMarkDto = 'same' | 'changed' | 'added' | 'removed';
+
+/** 見出しに出す値の新旧。片側に無ければ null。 */
+export interface UnityAnimValuePairDto {
+  readonly before: string | null;
+  readonly after: string | null;
+}
+
+export interface UnityAnimSummaryDto {
+  /** 長さ（秒）。 */
+  readonly length: UnityAnimValuePairDto;
+  readonly sampleRate: UnityAnimValuePairDto;
+  /** ループ（`1` / `0`）。 */
+  readonly loop: UnityAnimValuePairDto;
+}
+
+/**
+ * ドープシートの 1 行（カーブ 1 本）。**キーは時刻と印だけ**を送り、中身は選んだときに `unity.getKey` で取る
+ * （ベイクしたモーションは数十万キーになるので、全キーの中身を 1 回で送ると画面が止まる）。
+ */
+export interface UnityAnimCurveDto {
+  /** ファイルの中で一意な鍵。`unity.getKey` に渡す。 */
+  readonly id: string;
+  readonly kind: UnityAnimCurveKindDto;
+  /** 対象のパス（`Root/Body`）。ルートは空文字。イベントも空文字。 */
+  readonly path: string;
+  /** `m_FloatCurves` / `m_PPtrCurves` の attribute。位置・回転・拡縮では空。 */
+  readonly attribute: string;
+  readonly mark: UnityAnimMarkDto;
+  /** キーの時刻（秒）。数値として読めないキーは null。並びは時刻順。 */
+  readonly times: readonly (number | null)[];
+  /** キーの印。1 文字 1 キーで `times` と同じ並び（`s` 同じ / `c` 変更 / `a` 追加 / `r` 削除）。 */
+  readonly marks: string;
+}
+
+export interface UnityAnimDto {
+  readonly summary: UnityAnimSummaryDto;
+  readonly curves: readonly UnityAnimCurveDto[];
+}
+
+/** 選んだキー 1 つの表（`unity.getKey`）。 */
+export interface UnityAnimKeyDetailDto {
+  readonly curveId: string;
+  /** カーブの中のキーの添字（`times` の添字）。 */
+  readonly key: number;
+  /** 書かれているとおりの時刻。 */
+  readonly time: string;
+  /** 「変数 / 変更前 / 変更後」。行ごとのステージはしないので、各行の `selection` は null。 */
+  readonly rows: readonly UnityRowDto[];
+  /**
+   * 「1 キーだけステージ」で送る座標。null ならボタンを出さない。
+   * 同じパス・同じ時刻のエディタ用カーブ（`m_EditorCurves`）のキーの行も含む。
+   */
+  readonly selection: readonly HunkSelectionDto[] | null;
+  /** 一緒に入るエディタ用カーブのキーのうち、変わっているものの数。押す前に見せる。 */
+  readonly alsoStages: number;
 }
 
 export interface UnityConflictDto {

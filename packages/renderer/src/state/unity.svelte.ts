@@ -1,6 +1,8 @@
 import type {
   FtErrorDto,
   HunkSelectionDto,
+  UnityAnimCurveDto,
+  UnityAnimKeyDetailDto,
   UnityNodeDetailDto,
   UnityNodeDto,
   UnityViewDto,
@@ -19,8 +21,21 @@ interface NodeKey extends ViewKey {
   readonly nodeId: string;
 }
 
+/** `.anim` の選んだキー（カーブとその中の添字）。 */
+export interface AnimKeyRef {
+  readonly curveId: string;
+  readonly key: number;
+}
+
+interface KeyKey extends ViewKey, AnimKeyRef {}
+
+/** ドープシートの横の縮尺（1 秒あたりの px）の範囲と既定。 */
+export const ANIM_ZOOM_MIN = 40;
+export const ANIM_ZOOM_MAX = 4000;
+export const ANIM_ZOOM_DEFAULT = 240;
+
 /**
- * Unity Prefab 差分モード（決定 32）。
+ * Unity 差分モード（決定 32）。`.anim` はヒエラルキーの代わりにドープシート（2026-11-26 追記）。
  *
  * **モードが見えているときだけ取る。** ほかのモードでいる限り、Prefab の全文取得（対応表 #48）も diff も
  * 1 度も実行しない。ヒエラルキー全体（ビュー）と、選んだノードのプロパティ表は別々に取る
@@ -32,8 +47,19 @@ export class UnityStore {
   readonly #view: Resource<ViewKey, UnityViewDto>;
   /** 選択中のノードの表。 */
   readonly #node: Resource<NodeKey, UnityNodeDetailDto | null>;
+  /** `.anim` の選択中のキーの表（決定 32 の 2026-11-26 追記）。 */
+  readonly #key: Resource<KeyKey, UnityAnimKeyDetailDto | null>;
 
   selectedNode = $state<string | null>(null);
+  /** `.anim` の選択中のキー。 */
+  selectedKey = $state<AnimKeyRef | null>(null);
+  /** `.anim` のドープシートで畳んでいるパス。**初期は空＝全部開く。** */
+  readonly collapsedPaths = new SvelteSet<string>();
+  /**
+   * ドープシートの横の縮尺（1 秒あたりの px）。列幅と同じく、アプリを開いている間だけ覚える
+   * （設定ファイルには書かない）。
+   */
+  animZoom = $state(ANIM_ZOOM_DEFAULT);
   /**
    * 展開中の GameObject（id の集合）。初期は「変更のある節までの経路」だけ。
    * SvelteSet なので中身を書き換えるだけで画面が追従する（作り直さない）。
@@ -76,6 +102,10 @@ export class UnityStore {
     this.#node = new Resource({
       fetch: ({ path, staged, nodeId }) => api.unity.getNode({ session: repo.sessionId, path, staged, nodeId }),
     });
+    this.#key = new Resource({
+      fetch: ({ path, staged, curveId, key }) =>
+        api.unity.getKey({ session: repo.sessionId, path, staged, curveId, key }),
+    });
   }
 
   /** 選んでいるファイルの、Unity モードでの鍵。一覧はステージ済み／変更の 2 つなので combined は来ない。 */
@@ -112,8 +142,30 @@ export class UnityStore {
     return this.#node.loading;
   }
 
+  get #keyKey(): KeyKey | null {
+    const view = this.view;
+    const ref = this.selectedKey;
+    return view === null || view.anim === null || ref === null
+      ? null
+      : { path: view.path, staged: view.staged, curveId: ref.curveId, key: ref.key };
+  }
+
+  /** `.anim` の選択中のキーの表。 */
+  get key(): UnityAnimKeyDetailDto | null {
+    return this.#key.shows(this.#keyKey) ? this.#key.value : null;
+  }
+
+  get keyLoading(): boolean {
+    return this.#key.loading;
+  }
+
   get error(): FtErrorDto | null {
-    return this.#indexError ?? (this.#view.shows(this.#viewKey) ? this.#view.error : null) ?? this.#node.error;
+    return (
+      this.#indexError ??
+      (this.#view.shows(this.#viewKey) ? this.#view.error : null) ??
+      this.#node.error ??
+      this.#key.error
+    );
   }
 
   /**
@@ -134,10 +186,16 @@ export class UnityStore {
     const after = this.view;
     if (after === null) return;
     if (after !== before) await this.#arrange(before, after);
+    else if (after.anim !== null) await this.#key.ensure(this.#keyKey, this.#stamp);
     else await this.#node.ensure(this.#nodeKey, this.#stamp);
   }
 
   async #arrange(previous: UnityViewDto | null, view: UnityViewDto): Promise<void> {
+    if (view.format === 'anim') {
+      await this.#arrangeAnim(previous, view);
+      return;
+    }
+    this.selectedKey = null;
     this.#keepChoices(view);
     const keptNode = this.selectedNode;
     const sameConflict =
@@ -160,6 +218,41 @@ export class UnityStore {
     }
     this.selectedNode = first?.id ?? null;
     await this.#node.ensure(this.#nodeKey, this.#stamp);
+  }
+
+  /**
+   * `.anim` のビューが届いたとき。同じファイルの取り直し（ステージの直後など）なら、選んでいるキーと
+   * 畳みをそのまま残す（そのキーがまだあれば）。別のファイルなら、最初の変わったキーを選び直す。
+   */
+  async #arrangeAnim(previous: UnityViewDto | null, view: UnityViewDto): Promise<void> {
+    this.#keepChoices(view);
+    this.selectedNode = null;
+    const anim = view.anim;
+    const samePath = previous !== null && previous.path === view.path && previous.anim !== null;
+    const kept = this.selectedKey;
+    const stillThere =
+      kept !== null && anim !== null && (anim.curves.find((c) => c.id === kept.curveId)?.times.length ?? 0) > kept.key;
+    if (!samePath) this.collapsedPaths.clear();
+    if (!(samePath && stillThere)) this.selectedKey = anim === null ? null : firstChangedKey(anim.curves);
+    await this.#key.ensure(this.#keyKey, this.#stamp);
+  }
+
+  /** ドープシートでキーを選ぶ。表はここで初めて取りに行く。 */
+  async selectKey(curveId: string, key: number): Promise<void> {
+    if (this.#repo.id === null || this.view?.anim == null) return;
+    this.selectedKey = { curveId, key };
+    await this.#key.ensure(this.#keyKey, this.#stamp);
+  }
+
+  /** ドープシートのパスの畳みを切り替える。選択は動かさない。 */
+  togglePath(path: string): void {
+    if (this.collapsedPaths.has(path)) this.collapsedPaths.delete(path);
+    else this.collapsedPaths.add(path);
+  }
+
+  /** ドープシートの横の縮尺を変える（範囲に収める）。 */
+  setAnimZoom(pxPerSecond: number): void {
+    this.animZoom = Math.min(ANIM_ZOOM_MAX, Math.max(ANIM_ZOOM_MIN, Math.round(pxPerSecond)));
   }
 
   /** 選択を、新しいビューの単位に合わせて残す／捨てる。 */
@@ -276,7 +369,9 @@ export class UnityStore {
   clear(): void {
     this.#view.clear();
     this.#node.clear();
+    this.#key.clear();
     this.selectedNode = null;
+    this.selectedKey = null;
   }
 
   /** Unity モードを離れたときに持ち物を手放す（100MB のシーンを掴み続けない）。 */
@@ -287,5 +382,17 @@ export class UnityStore {
     this.#indexError = null;
     this.expanded.clear();
     this.componentsShown.clear();
+    this.collapsedPaths.clear();
   }
+}
+
+/** 最初に目がいくキー（最初の変わったキー）。何も変わっていなければ先頭のカーブの先頭のキー。 */
+function firstChangedKey(curves: readonly UnityAnimCurveDto[]): AnimKeyRef | null {
+  for (const curve of curves) {
+    for (let i = 0; i < curve.marks.length; i += 1) {
+      if (curve.marks[i] !== 's') return { curveId: curve.id, key: i };
+    }
+  }
+  const first = curves.find((c) => c.times.length > 0);
+  return first === undefined ? null : { curveId: first.id, key: 0 };
 }

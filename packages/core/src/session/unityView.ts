@@ -32,16 +32,24 @@ import {
   buildLineIndex,
   buildRows,
   buildSideTree,
+  type ClipSide,
+  companionKeys,
   companionRows,
   type ConflictPlan,
   type GuidResolver,
   isUnityYaml,
+  keyRows,
   type LineIndex,
+  linesOfRange,
+  mergeClips,
+  type MergedClip,
   type MergedNode,
   mergeTrees,
   parseUnityFile,
   planConflict,
   type PropertyRow,
+  readAnimClip,
+  selectionForLines,
   selectionForRow,
   selectionForRows,
   type HunkPick,
@@ -54,14 +62,22 @@ import type { OverwriteCheck, WorktreeMatch } from './conflict/overwrite.js';
 import { readConflictWorktree, type ConflictWorktree } from './conflict/worktree.js';
 
 /** Unity モードが解釈できるファイル。1 か所で決める（増やすときはここだけ）。 */
-const UNITY_EXTENSIONS = ['.prefab', '.unity'] as const;
+const UNITY_EXTENSIONS = ['.prefab', '.unity', '.anim'] as const;
+
+/** `.anim`（AnimationClip）。ヒエラルキーではなくドープシートで見せる（決定 32 の 2026-11-26 追記）。 */
+const ANIM_EXTENSION = '.anim';
 
 export type UnityFormat =
-  /** テキストの Unity YAML。展開できる。 */
+  /** テキストの Unity YAML（Prefab / シーン）。展開できる。 */
   | 'yaml'
+  /**
+   * テキストの `.anim`。`anim` にクリップの突き合わせが入る。
+   * 未マージのときは `anim` が null で `refusal` が `conflict`（このモードでは解消しない。案内だけ）。
+   */
+  | 'anim'
   /** バイナリシリアライズ、LFS のポインタ、壊れた先頭。「展開できません」を出す。 */
   | 'binary'
-  /** `.prefab` / `.unity` ではない。「Prefab ではありません」を出す。 */
+  /** `.prefab` / `.unity` / `.anim` ではない。案内だけを出す。 */
   | 'not-prefab';
 
 /**
@@ -111,6 +127,8 @@ export interface UnityView {
   readonly refusal: UnityRefusal | null;
   /** 未マージのときだけ非 null。 */
   readonly conflict: UnityConflict | null;
+  /** `.anim` の突き合わせ（`format === 'anim'` で読めたときだけ非 null）。 */
+  readonly anim: MergedClip | null;
 
   /* 以下は内部用。renderer へは渡さない（DTO には載せない）。 */
   readonly oldFile: UnityFile | null;
@@ -130,6 +148,20 @@ export interface UnityRow {
 export function isUnityPath(path: string): boolean {
   const lower = path.toLowerCase();
   return UNITY_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+export function isAnimPath(path: string): boolean {
+  return path.toLowerCase().endsWith(ANIM_EXTENSION);
+}
+
+/** 選んだキー 1 つの表と、「1 キーだけステージ」の座標。 */
+export interface UnityAnimKeyDetail {
+  readonly timeText: string;
+  readonly rows: readonly PropertyRow[];
+  /** ステージできないなら null（変わっていないキー、または理由ありで口を出さない）。 */
+  readonly selection: readonly HunkPick[] | null;
+  /** 一緒に入るエディタ用カーブのキーのうち、変わっているものの数。 */
+  readonly alsoStages: number;
 }
 
 /** ビューを組み立てるのに要るものだけ。`RepositorySession` がこれを満たす。 */
@@ -154,19 +186,22 @@ export async function buildUnityView(
   resolveGuid?: GuidResolver,
 ): Promise<UnityView> {
   const worktreeRev = source.worktreeRev;
-  const base = { path, staged, worktreeRev, conflict: null, oldFile: null, newFile: null, lineIndex: null } as const;
+  const base = { path, staged, worktreeRev, conflict: null, anim: null, oldFile: null, newFile: null, lineIndex: null } as const;
 
   if (!isUnityPath(path)) {
     return { ...base, format: 'not-prefab', nodes: [], stageable: false, refusal: null };
   }
-
-  const ctx = source.context(signal);
+  const anim = isAnimPath(path);
 
   // 未マージは status の「変更」側にしか出ない（staged 側の一覧には載らない）
   const entry = source.snapshot?.entries.find((e) => e.path === path);
   if (!staged && entry?.kind === 'unmerged') {
-    return buildConflictView(source, ctx, path, worktreeRev, resolveGuid, signal);
+    // 未マージの .anim はこのモードでは解消しない（案内だけ。決定 32 の 2026-11-26 追記）。git は打たない
+    if (anim) return { ...base, format: 'anim', nodes: [], stageable: false, refusal: 'conflict' };
+    return buildConflictView(source, source.context(signal), path, worktreeRev, resolveGuid, signal);
   }
+
+  const ctx = source.context(signal);
 
   // 未ステージ: 旧 = index の blob / 新 = 作業ツリー（git 0 プロセス）
   // ステージ済み: 旧 = HEAD の blob / 新 = index の blob
@@ -189,45 +224,90 @@ export async function buildUnityView(
 
   const oldFile = parseUnityFile(oldText);
   const newFile = parseUnityFile(newText);
-  const nodes = mergeTrees(
-    buildSideTree(oldFile, resolveGuid),
-    buildSideTree(newFile, resolveGuid),
-  );
+  // .anim はヒエラルキーを組まず、クリップを突き合わせる。Prefab / シーンはクリップを読まない
+  const shape = anim
+    ? {
+        format: 'anim' as const,
+        nodes: [],
+        anim: mergeClips(clipSide(oldFile, oldText), clipSide(newFile, newText)),
+      }
+    : {
+        format: 'yaml' as const,
+        nodes: mergeTrees(buildSideTree(oldFile, resolveGuid), buildSideTree(newFile, resolveGuid)),
+        anim: null,
+      };
 
   // 座標の出どころは apply が読み直すのと同じ diff（A-3）。
   // 取れなくても**表示は出す**——読む機能は行の対応と関係が無い（A-5）
   const diff = await source.getDiffForPatch(path, staged, signal);
   if (diff === null) {
-    return { ...base, format: 'yaml', nodes, stageable: false, refusal: 'no-diff', oldFile, newFile };
+    return { ...base, ...shape, stageable: false, refusal: 'no-diff', oldFile, newFile };
   }
 
   const refusal = canBuildPatch(diff);
   if (refusal !== null) {
-    return { ...base, format: 'yaml', nodes, stageable: false, refusal, oldFile, newFile };
+    return { ...base, ...shape, stageable: false, refusal, oldFile, newFile };
   }
 
   // 全文と diff の照合。ここが落ちると「押した行とは別の場所が index に入る」（A-2）
   if (!verifyAlignment(oldFile, diff, 'old') || !verifyAlignment(newFile, diff, 'new')) {
-    return {
-      ...base,
-      format: 'yaml',
-      nodes,
-      stageable: false,
-      refusal: 'alignment',
-      oldFile,
-      newFile,
-    };
+    return { ...base, ...shape, stageable: false, refusal: 'alignment', oldFile, newFile };
   }
 
   return {
     ...base,
-    format: 'yaml',
-    nodes,
+    ...shape,
     stageable: true,
     refusal: null,
     oldFile,
     newFile,
     lineIndex: buildLineIndex(diff),
+  };
+}
+
+/** 片側のクリップ。中身が空（その版に無い）なら null。AnimationClip が見つからなければ空のクリップとして扱う。 */
+function clipSide(file: UnityFile, text: string): ClipSide | null {
+  if (text.length === 0) return null;
+  const clip = readAnimClip(file) ?? {
+    sampleRate: null,
+    startTime: null,
+    stopTime: null,
+    loopTime: null,
+    curves: [],
+    editorCurves: [],
+  };
+  return { file, clip };
+}
+
+/**
+ * 選んだキー 1 つの表と座標（`.anim`）。キーの中身は**ここで初めて**開く（`rowsFor` と同じ考え方）。
+ *
+ * 「1 キーだけステージ」の座標は、そのキーの行と、同じパス・同じ時刻のエディタ用カーブのキーの行の和集合
+ * （決定 32 の 2026-11-26 追記）。変わっていないキーには座標を出さない。
+ */
+export function animKeyFor(view: UnityView, curveId: string, keyIndex: number): UnityAnimKeyDetail | null {
+  const clip = view.anim;
+  if (clip === null) return null;
+  const curve = clip.curves.find((c) => c.id === curveId);
+  const key = curve?.keys[keyIndex];
+  if (curve === undefined || key === undefined) return null;
+
+  const rows = keyRows(view.oldFile, key.old, view.newFile, key.new);
+  const index = view.stageable ? view.lineIndex : null;
+  if (index === null || key.mark === 'same') return { timeText: key.timeText, rows, selection: null, alsoStages: 0 };
+
+  const companions = companionKeys(clip, curve, key);
+  const oldLines: number[] = [];
+  const newLines: number[] = [];
+  for (const k of [key, ...companions]) {
+    if (k.old !== null) oldLines.push(...linesOfRange(k.old.startLine, k.old.endLine));
+    if (k.new !== null) newLines.push(...linesOfRange(k.new.startLine, k.new.endLine));
+  }
+  return {
+    timeText: key.timeText,
+    rows,
+    selection: selectionForLines(index, oldLines, newLines),
+    alsoStages: companions.filter((k) => k.mark !== 'same').length,
   };
 }
 
@@ -292,7 +372,7 @@ async function buildConflictView(
     fingerprint: worktree.fingerprint,
   } as const;
   const unresolved: UnityConflict = { ...shape, plan: null, baseFile: null };
-  const base = { path, staged: false, worktreeRev, lineIndex: null, stageable: false } as const;
+  const base = { path, staged: false, worktreeRev, lineIndex: null, stageable: false, anim: null } as const;
 
   if (isBinary(oursBlob) || isBinary(theirsBlob)) {
     return { ...base, conflict: unresolved, format: 'binary', nodes: [], refusal: 'binary', oldFile: null, newFile: null };

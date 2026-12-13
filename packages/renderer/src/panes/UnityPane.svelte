@@ -1,8 +1,9 @@
 <script lang="ts">
   /*
-   * Unity Prefab 差分モードの右側（決定 32）。
+   * Unity 差分モードの右側（決定 32）。
    *
    * 中を左右に 2 分割し、左＝ヒエラルキー／右＝プロパティ表を置く器。
+   * `.anim` のときだけは中身をドープシート（UnityAnimPane）に替える（2026-11-26 追記）。
    * 「展開できない」系の案内もここが出す——どの状態でも**必ず何か出る**ようにして、
    * 白い画面に落ちないようにする。
    *
@@ -12,6 +13,7 @@
   import ConflictBar from '../components/ConflictBar.svelte';
   import SplitPane from '../components/SplitPane.svelte';
   import { layoutSize } from '../lib/paneSize.svelte.js';
+  import UnityAnimPane from './UnityAnimPane.svelte';
   import UnityHierarchyPane from './UnityHierarchyPane.svelte';
   import UnityPropertyPane from './UnityPropertyPane.svelte';
   import { shell } from '../state/index.js';
@@ -62,9 +64,9 @@
   const blocker = $derived(writeBlocker(conflict, repo.unity.choices));
 </script>
 
-<section class="unity-pane" aria-label="Unity Prefab 差分">
+<section class="unity-pane" aria-label="Unity 差分">
   {#if selected === null}
-    <p class="empty">ファイルを選択すると Prefab の中身を表示します。</p>
+    <p class="empty">ファイルを選択すると Prefab・アニメーションの中身を表示します。</p>
   {:else if repo.unity.loading && view === null}
     <p class="empty">読み込み中…</p>
   {:else if repo.unity.error !== null}
@@ -72,7 +74,23 @@
   {:else if view === null}
     <p class="empty">読み込み中…</p>
   {:else if view.format === 'not-prefab'}
-    <p class="empty">Prefab ではありません。差分は差分モードで確認してください。</p>
+    <p class="empty">Unity のファイル（.prefab / .unity / .anim）ではありません。差分は差分モードで確認してください。</p>
+  {:else if view.format === 'anim'}
+    <!--
+      .anim はドープシート（決定 32 の 2026-11-26 追記）。
+      未マージの .anim はこのモードでは解消しない（案内だけ。帯も出さない）。
+    -->
+    {#if view.anim === null}
+      <p class="empty">未マージのアニメーションは、このモードでは解消できません。差分モードで解消してください。</p>
+    {:else}
+      {#if notice !== ''}
+        <p class="notice">{notice}</p>
+      {/if}
+      {#if repo.unity.loading}
+        <p class="notice">読み込み中…</p>
+      {/if}
+      <UnityAnimPane />
+    {/if}
   {:else}
     {#if conflict !== null}
       <!--

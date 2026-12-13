@@ -37,7 +37,7 @@ export class RepoStore implements RepoPort {
   readonly log: LogStore;
   /** stash。 */
   readonly stash: StashStore;
-  /** Unity Prefab 差分。 */
+  /** Unity 差分（Prefab / シーン / .anim）。 */
   readonly unity: UnityStore;
   /** Excel 差分。 */
   readonly excel: ExcelStore;

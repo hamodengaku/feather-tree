@@ -70,7 +70,7 @@ export const DEFAULT_PREFERENCES: Preferences = defaultsOf(PREFERENCES);
  *  - 'stash'      Stash 保存モード。差分モードと同じ 2 ペインで、下端の箱だけが替わる
  *  - 'log'        コミットログモード。上下 2 分割（履歴 / コミット詳細）
  *  - 'stash-list' Stash 解放モード。上下 2 分割（stash 一覧 / stash 詳細）
- *  - 'unity'      Unity Prefab 差分モード。差分モードと同じ土台で、右が Unity ペインに替わる
+ *  - 'unity'      Unity 差分モード。差分モードと同じ土台で、右が Unity ペインに替わる
  *  - 'excel'      Excel 差分モード。ブランチペインの位置に Excel ファイル一覧、残り全部にグリッド
  */
 export const VIEW_MODES = ['diff', 'log', 'stash', 'stash-list', 'unity', 'excel'] as const;

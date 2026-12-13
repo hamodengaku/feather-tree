@@ -76,7 +76,7 @@ export const MODES: readonly ModeDefinition[] = [
   },
   {
     id: 'unity',
-    title: 'Unity Prefab 差分モード（Prefab / シーンをコンポーネント単位で見る）',
+    title: 'Unity 差分モード（Prefab / シーンをコンポーネント単位で、アニメーションをキー単位で見る）',
     frame: 'worktree',
     lists: 'two',
     enterLayout: { branchPaneCollapsed: true },

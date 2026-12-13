@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { UnityNodeDetailDto } from '@feathertree/ipc';
+import type { UnityAnimKeyDetailDto, UnityNodeDetailDto } from '@feathertree/ipc';
+import { ANIM_ZOOM_MAX, ANIM_ZOOM_MIN } from '../src/state/unity.svelte.js';
 import { boot, entry, settle, type FakeApi } from './fakeApi.js';
 
 /*
- * Unity Prefab 差分モード（決定 32。state/unity.svelte.ts）。
+ * Unity 差分モード（決定 32。state/unity.svelte.ts）。
  *   - モードが見えているときだけ取る（ほかのモードでは unity の取得を 1 度も呼ばない）
  *   - 読み込み中に選び直されたら古い応答を捨てる（要件 12）
  *   - ステージは既存の hunk のステージにそのまま流れる（新しい口を増やさない）
@@ -261,6 +262,101 @@ describe('ステージ（要件 13）', () => {
     const mark = fake.mark();
     await shell.repo.unity.applySelection(same?.selection ?? null);
     expect(fake.since(mark)).toEqual([]);
+  });
+});
+
+/*
+ * `.anim` のドープシート（決定 32 の 2026-11-26 追記）。
+ *   - ビューにはキーの時刻と印だけが来る。キーの表は選んだときに unity.getKey で取る
+ *   - 最初の変わったキーを選んでおく
+ *   - ステージの後の取り直しでも、選んでいるキーと畳みは残る
+ */
+function keyDetail(curveId: string, key: number): UnityAnimKeyDetailDto {
+  return {
+    curveId,
+    key,
+    time: '0.25',
+    rows: [{ key: 'value.y', before: '1', after: '2', state: 'changed', selection: null, alsoStages: 0 }],
+    selection: [{ index: 0, header: '@@ -1,3 +1,3 @@', lineCount: 3, lines: [1, 2] }],
+    alsoStages: 1,
+  };
+}
+
+async function bootAnim(setup?: (fake: FakeApi) => void) {
+  return boot((f) => {
+    f.layout = { ...f.layout, viewMode: 'unity' };
+    f.repo('s1').changes = [entry('Assets/Run.anim'), entry('Assets/Walk.anim')];
+    f.repo('s1').unityFormat = 'anim';
+    f.repo('s1').unityKeyDetails.set('event@0', keyDetail('event', 0));
+    f.repo('s1').unityKeyDetails.set('pos@1', keyDetail('pos', 1));
+    setup?.(f);
+  });
+}
+
+describe('.anim のドープシート', () => {
+  it('最初の変わったキーを選び、そのキーの表だけを取る（getNode は呼ばない）', async () => {
+    const { shell, fake } = await bootAnim();
+    await shell.repo.tree.select({ path: 'Assets/Run.anim', side: 'unstaged' });
+    const unity = shell.repo.unity;
+    expect(unity.view?.anim?.curves.map((c) => c.id)).toEqual(['event', 'sprite', 'pos', 'rot', 'tail']);
+    expect(unity.selectedKey).toEqual({ curveId: 'event', key: 0 });
+    expect(unity.key?.curveId).toBe('event');
+    expect(fake.last('unity.getKey')).toEqual({ session: 's1', path: 'Assets/Run.anim', staged: false, curveId: 'event', key: 0 });
+    expect(fake.count('unity.getNode')).toBe(0);
+  });
+
+  it('キーを選ぶと、そのキーの表を取りに行く', async () => {
+    const { shell, fake } = await bootAnim();
+    await shell.repo.tree.select({ path: 'Assets/Run.anim', side: 'unstaged' });
+    await shell.repo.unity.selectKey('pos', 1);
+    expect(shell.repo.unity.key?.key).toBe(1);
+    expect(fake.last('unity.getKey')).toMatchObject({ curveId: 'pos', key: 1 });
+  });
+
+  it('1 キーだけステージは既存の worktree.stageHunks に流れ、取り直しても選択と畳みが残る', async () => {
+    const { shell, fake } = await bootAnim();
+    await shell.repo.tree.select({ path: 'Assets/Run.anim', side: 'unstaged' });
+    const unity = shell.repo.unity;
+    await unity.selectKey('pos', 1);
+    unity.togglePath('Root/Body');
+
+    await unity.applySelection(unity.key?.selection ?? null);
+
+    expect(fake.last('worktree.stageHunks')).toMatchObject({ path: 'Assets/Run.anim', hunks: [{ index: 0, lines: [1, 2] }] });
+    expect(unity.selectedKey).toEqual({ curveId: 'pos', key: 1 });
+    expect(unity.collapsedPaths.has('Root/Body')).toBe(true);
+  });
+
+  it('別の .anim へ移ると、畳みを捨てて最初の変わったキーを選び直す', async () => {
+    const { shell } = await bootAnim();
+    await shell.repo.tree.select({ path: 'Assets/Run.anim', side: 'unstaged' });
+    const unity = shell.repo.unity;
+    await unity.selectKey('pos', 1);
+    unity.togglePath('Root/Body');
+    await shell.repo.tree.select({ path: 'Assets/Walk.anim', side: 'unstaged' });
+    expect(unity.selectedKey).toEqual({ curveId: 'event', key: 0 });
+    expect(unity.collapsedPaths.size).toBe(0);
+  });
+
+  it('未マージの .anim（anim が null）はキーを取りに行かない', async () => {
+    const { shell, fake } = await bootAnim((f) => {
+      f.repo('s1').unityAnim = null;
+      f.repo('s1').unityStageable = false;
+      f.repo('s1').unityRefusal = 'conflict';
+    });
+    await shell.repo.tree.select({ path: 'Assets/Run.anim', side: 'unstaged' });
+    expect(shell.repo.unity.view?.format).toBe('anim');
+    expect(shell.repo.unity.selectedKey).toBeNull();
+    expect(fake.count('unity.getKey')).toBe(0);
+  });
+
+  it('横の縮尺は範囲に収める', async () => {
+    const { shell } = await bootAnim();
+    const unity = shell.repo.unity;
+    unity.setAnimZoom(1);
+    expect(unity.animZoom).toBe(ANIM_ZOOM_MIN);
+    unity.setAnimZoom(1_000_000);
+    expect(unity.animZoom).toBe(ANIM_ZOOM_MAX);
   });
 });
 

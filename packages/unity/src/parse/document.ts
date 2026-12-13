@@ -226,6 +226,24 @@ export function scanDocumentKey(
   return null;
 }
 
+/**
+ * ブロックシーケンスの**1 要素だけ**を今すぐパースする（`.anim` のカーブ・キー用）。
+ *
+ * `dashLine` は `- ` で始まる行、`indent` はそのハイフンの桁、`limit` はその要素の最後の行。
+ * `.anim` は 1 ドキュメントに数十万キーが入りうるので、本体を `documentBody` で丸ごと
+ * オブジェクトにせず、要素を 1 つずつ開いて要るものだけ抜き出し、残りは捨てる（F-1 と同じ考え方）。
+ * ハイフンで始まらない行を渡されたら null（壊れた入力でも投げない）。
+ */
+export function parseSequenceItem(
+  view: LineView,
+  dashLine: number,
+  indent: number,
+  limit: number,
+): UnityValue | null {
+  if (indentOf(view, dashLine) !== indent || !startsWithDash(view, dashLine, indent)) return null;
+  return parseSequence(view, dashLine, indent, limit).value.items[0] ?? null;
+}
+
 /* ------------------------------------------------------------------ ブロック */
 
 /**

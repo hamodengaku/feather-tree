@@ -84,7 +84,9 @@ export { BrokenRepositoryError, RestoreTimeoutError, SessionManager, displayName
 export { buildScriptIndex, EMPTY_SCRIPT_INDEX, extractGuid } from './session/scriptIndex.js';
 export type { ScriptIndex } from './session/scriptIndex.js';
 export {
+  animKeyFor,
   buildUnityView,
+  isAnimPath,
   isUnityPath,
   rowsFor,
   selectionForNode,
@@ -123,6 +125,7 @@ export type {
   UnityConflict,
   UnityFormat,
   UnityRefusal,
+  UnityAnimKeyDetail,
   UnityRow,
   UnityView,
   UnityViewSource,

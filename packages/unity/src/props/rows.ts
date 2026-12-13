@@ -50,6 +50,16 @@ export function flattenDocument(file: UnityFile, doc: UnityDocument): readonly F
   return out;
 }
 
+/**
+ * ドキュメントではなく**値 1 つ**を平らにする（`.anim` のキー 1 つの表。`anim/keyRows.ts`）。
+ * 規則は `flattenDocument` と同じ（フローは `value.x` のように開く、重複キーは `#2`）。
+ */
+export function flattenValueAt(file: UnityFile, value: UnityValue): readonly FlatProperty[] {
+  const out: FlatProperty[] = [];
+  flattenValue(file, value, '', out, 0);
+  return out;
+}
+
 function flattenValue(
   file: UnityFile,
   value: UnityValue,
@@ -129,7 +139,17 @@ export function buildRows(
     oldFile !== null && oldDoc !== null ? flattenDocument(oldFile, oldDoc) : [];
   const newProps =
     newFile !== null && newDoc !== null ? flattenDocument(newFile, newDoc) : [];
+  return mergeProps(oldProps, newProps);
+}
 
+/**
+ * 旧側・新側の平らな並びを 1 つの表にする（`buildRows` と `.anim` のキーの表で共通）。
+ * 新側を軸に、旧側にしか無い行を旧側での位置に差し込む。
+ */
+export function mergeProps(
+  oldProps: readonly FlatProperty[],
+  newProps: readonly FlatProperty[],
+): readonly PropertyRow[] {
   const oldByKey = new Map<string, FlatProperty>();
   for (const prop of oldProps) if (!oldByKey.has(prop.key)) oldByKey.set(prop.key, prop);
   const newByKey = new Map<string, FlatProperty>();

@@ -241,7 +241,59 @@ describe('Unity モードの窓口', () => {
     expect(await getNode(id, 'Assets/Player.prefab', false, '999')).toBeNull();
   });
 
-  it('.prefab / .unity 以外は not-prefab（エラーにはしない）', async () => {
+  it('.anim はドープシートの材料（時刻と印だけ）を返し、getKey でキー 1 つの表と座標を返す', async () => {
+    const clip = (y: string): string =>
+      [
+        '%YAML 1.1',
+        '%TAG !u! tag:unity3d.com,2011:',
+        '--- !u!74 &7400000',
+        'AnimationClip:',
+        '  m_Name: Run',
+        '  m_PositionCurves:',
+        '  - curve:',
+        '      serializedVersion: 2',
+        '      m_Curve:',
+        '      - serializedVersion: 3',
+        '        time: 0',
+        '        value: {x: 0, y: 0, z: 0}',
+        '      - serializedVersion: 3',
+        '        time: 0.5',
+        '        value: {x: 0, y: ' + y + ', z: 0}',
+        '      m_PreInfinity: 2',
+        '    path: Root/Body',
+        '  m_SampleRate: 30',
+        '',
+      ].join(LF);
+    await write('Assets/Run.anim', clip('1'));
+    await runGit(dir, ['add', '-A']);
+    await runGit(dir, ['commit', '-m', 'init']);
+    await write('Assets/Run.anim', clip('2'));
+    const id = await t.open(dir);
+
+    const view = await getView(id, 'Assets/Run.anim', false);
+    expect(view.format).toBe('anim');
+    expect(view.nodes).toHaveLength(0);
+    expect(view.anim?.summary.sampleRate).toEqual({ before: '30', after: '30' });
+    const curve = view.anim?.curves[0];
+    expect(curve).toMatchObject({ kind: 'position', path: 'Root/Body', mark: 'changed', times: [0, 0.5], marks: 'sc' });
+
+    const key = unwrap(
+      await t.api.unity.getKey({ session: id, path: 'Assets/Run.anim', staged: false, curveId: curve?.id ?? '', key: 1 }),
+    );
+    expect(key?.time).toBe('0.5');
+    expect(key?.rows.find((r) => r.key === 'value.y')).toMatchObject({ before: '1', after: '2', state: 'changed', selection: null });
+    expect(key?.selection).not.toBeNull();
+    // 変わっていないキーには座標を出さない。知らないキーは null
+    const same = unwrap(
+      await t.api.unity.getKey({ session: id, path: 'Assets/Run.anim', staged: false, curveId: curve?.id ?? '', key: 0 }),
+    );
+    expect(same?.selection).toBeNull();
+    expect(
+      unwrap(await t.api.unity.getKey({ session: id, path: 'Assets/Run.anim', staged: false, curveId: 'nope', key: 0 })),
+    ).toBeNull();
+  });
+
+  it('.prefab / .unity / .anim 以外は not-prefab（エラーにはしない）', async () => {
     const id = await openWithEdit();
     const view = await getView(id, 'Assets/Script.cs', false);
     expect(view.format).toBe('not-prefab');
@@ -349,6 +401,9 @@ describe('Unity モードの窓口', () => {
     expect(failure(await t.api.unity.getNode({ session: id, path: outside, staged: false, nodeId: '100' })).kind).toBe(
       'invalid-path',
     );
+    expect(
+      failure(await t.api.unity.getKey({ session: id, path: outside, staged: false, curveId: 'x', key: 0 })).kind,
+    ).toBe('invalid-path');
   });
 
   it('知らないセッションは拒否する', async () => {

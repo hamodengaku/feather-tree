@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseUnityFile } from '../src/index.js';
+import { mergeClips, parseUnityFile, readAnimClip } from '../src/index.js';
 
 /*
  * Phase 12 M1 の受け入れ条件: 巨大なシーンを**2 秒以内・ヒープ増分がファイルサイズの 3 倍以内**で
@@ -94,6 +94,82 @@ function buildScene(targetBytes: number): string {
   }
   return parts.join(LF);
 }
+
+/**
+ * ベイクしたモーションに近い形の合成 `.anim` を作る（決定 32 の 2026-11-26 追記）。
+ * 60 fps で 1 本あたり 10 秒（601 キー）の位置・回転カーブを、骨の数だけ並べる。
+ * `bump` を変えると、各カーブの中ほどのキーが 1 つずつ変わる（新旧の突き合わせの計測用）。
+ */
+function buildClip(targetBytes: number, bump: string): string {
+  const parts: string[] = ['%YAML 1.1', '%TAG !u! tag:unity3d.com,2011:', '--- !u!74 &7400000', 'AnimationClip:', '  m_Name: Baked'];
+  const curves: string[] = ['  m_PositionCurves:'];
+  let size = 200;
+  let bone = 0;
+  while (size < targetBytes) {
+    const lines = ['  - curve:', '      serializedVersion: 2', '      m_Curve:'];
+    for (let k = 0; k <= 600; k += 1) {
+      const y = k === 300 ? bump : String(k / 600);
+      lines.push(
+        '      - serializedVersion: 3',
+        '        time: ' + String(k / 60),
+        '        value: {x: 0, y: ' + y + ', z: 0}',
+        '        inSlope: {x: 0, y: 0, z: 0}',
+        '        outSlope: {x: 0, y: 0, z: 0}',
+        '        tangentMode: 0',
+        '        weightedMode: 0',
+      );
+    }
+    lines.push('      m_PreInfinity: 2', '      m_PostInfinity: 2', '    path: Root/Bone' + String(bone));
+    const block = lines.join(LF);
+    curves.push(block);
+    size += block.length + 1;
+    bone += 1;
+  }
+  parts.push(...curves, '  m_SampleRate: 60', '  m_AnimationClipSettings:', '    m_StartTime: 0', '    m_StopTime: 10', '');
+  return parts.join(LF);
+}
+
+describe.runIf(targetMb > 0)('巨大な .anim の読み取りと突き合わせ', () => {
+  it('新旧の 2 側を読んで突き合わせる所要時間とヒープを記録する', () => {
+    const oldText = buildClip(targetMb * 1024 * 1024, '0.5');
+    const newText = buildClip(targetMb * 1024 * 1024, '0.75');
+    const bytes = oldText.length + newText.length;
+
+    const gc = (globalThis as { gc?: () => void }).gc;
+    gc?.();
+    const before = proc?.memoryUsage?.().heapUsed ?? 0;
+    const started = Date.now();
+    const oldFile = parseUnityFile(oldText);
+    const newFile = parseUnityFile(newText);
+    const oldClip = readAnimClip(oldFile);
+    const newClip = readAnimClip(newFile);
+    if (oldClip === null || newClip === null) throw new Error('not a clip');
+    const merged = mergeClips({ file: oldFile, clip: oldClip }, { file: newFile, clip: newClip });
+    const elapsedMs = Date.now() - started;
+    gc?.();
+    const after = proc?.memoryUsage?.().heapUsed ?? 0;
+    const heapDelta = after - before;
+    const keys = merged.curves.reduce((n, c) => n + c.keys.length, 0);
+    const changed = merged.curves.reduce((n, c) => n + c.keys.filter((k) => k.mark !== 'same').length, 0);
+
+    console.log(
+      [
+        'anim size=' + (bytes / 2 / 1024 / 1024).toFixed(1) + 'MB x2',
+        'curves=' + String(merged.curves.length),
+        'keys=' + String(keys),
+        'changedKeys=' + String(changed),
+        'ms=' + String(elapsedMs),
+        'heapDeltaMB=' + (heapDelta / 1024 / 1024).toFixed(1),
+        'heapRatio=' + (heapDelta / bytes).toFixed(2),
+      ].join(' '),
+    );
+
+    expect(changed).toBe(merged.curves.length);
+    // シーンと同じ受け入れ条件（2 側ぶんなので時間は 2 倍まで）
+    expect(elapsedMs).toBeLessThan(4000);
+    expect(heapDelta).toBeLessThan(bytes * 3);
+  });
+});
 
 describe.runIf(targetMb > 0)('巨大シーンのパース', () => {
   it('2 秒以内・ヒープ増分がファイルサイズの 3 倍以内で読める', () => {

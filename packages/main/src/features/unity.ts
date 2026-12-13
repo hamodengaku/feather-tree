@@ -1,5 +1,28 @@
-import { rowsFor, selectionForNode, unityConflictToken, type UnityView } from '@feathertree/core';
-import type { UnityConflictDto } from '@feathertree/ipc';
+import { animKeyFor, rowsFor, selectionForNode, unityConflictToken, type UnityView } from '@feathertree/core';
+import type { UnityAnimDto, UnityAnimMarkDto, UnityConflictDto } from '@feathertree/ipc';
+
+const MARK_CHAR: Readonly<Record<UnityAnimMarkDto, string>> = { same: 's', changed: 'c', added: 'a', removed: 'r' };
+
+/**
+ * `.anim` のドープシートの材料を DTO にする。**キーは時刻と印だけ**（中身は getKey で 1 つずつ）。
+ * 印は 1 文字 1 キーの文字列にする（数十万キーでも構造化クローンが軽いように）。
+ */
+function toUnityAnimDto(view: UnityView): UnityAnimDto | null {
+  const anim = view.anim;
+  if (anim === null) return null;
+  return {
+    summary: anim.summary,
+    curves: anim.curves.map((curve) => ({
+      id: curve.id,
+      kind: curve.kind,
+      path: curve.path,
+      attribute: curve.attribute,
+      mark: curve.mark,
+      times: curve.keys.map((k) => (Number.isFinite(k.time) ? k.time : null)),
+      marks: curve.keys.map((k) => MARK_CHAR[k.mark]).join(''),
+    })),
+  };
+}
 import { HandlerError } from '../errors.js';
 import type { Host } from '../host/host.js';
 import type { Handlers } from './types.js';
@@ -39,7 +62,7 @@ function releaseUnityViews(host: Host): void {
   for (const session of host.deps.sessions()?.all() ?? []) session.releaseUnityView();
 }
 
-/** Unity Prefab 差分（決定 32）。 */
+/** Unity 差分（決定 32）。 */
 export function unityHandlers(host: Host): Handlers<'unity'> {
   return {
     /*
@@ -59,6 +82,34 @@ export function unityHandlers(host: Host): Handlers<'unity'> {
         refusal: view.refusal,
         changedNodeCount: view.nodes.reduce((n, node) => (node.mark === 'same' ? n : n + 1), 0),
         conflict: toUnityConflictDto(view),
+        anim: toUnityAnimDto(view),
+      };
+    },
+
+    /*
+     * `.anim` の選んだキー 1 つ（決定 32 の 2026-11-26 追記）。getNode と同じく、ここで初めてキーの中身を開き、
+     * ステージの座標もここで計算して載せる（renderer は既存の stageHunks / unstageHunks に流すだけ）。
+     */
+    getKey: async ({ session, path, staged, curveId, key }, ctx) => {
+      const target = host.session(session);
+      host.inRoot(target, path);
+      const view = await target.getUnityView(path, staged, ctx.signal);
+      const detail = animKeyFor(view, curveId, key);
+      if (detail === null) return null;
+      return {
+        curveId,
+        key,
+        time: detail.timeText,
+        rows: detail.rows.map((row) => ({
+          key: row.key,
+          before: row.before,
+          after: row.after,
+          state: row.state,
+          selection: null,
+          alsoStages: 0,
+        })),
+        selection: detail.selection,
+        alsoStages: detail.alsoStages,
       };
     },
 
