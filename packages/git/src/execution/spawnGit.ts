@@ -44,7 +44,11 @@ export interface GitExit {
 
 /** 巨大出力を Buffer のまま逐次受け取るためのコンシューマ。 */
 export interface ChunkSink<T> {
-  push(chunk: Buffer): void;
+  /**
+   * 約束（Promise）を返すと、それが済むまで stdout を読むのを止める（受け取り側より速く溜めない。決定 36）。
+   * 約束が失敗したら git を落とし、その失敗を呼び出し側へ投げる。
+   */
+  push(chunk: Buffer): unknown;
   finish(): T;
 }
 
@@ -146,7 +150,7 @@ const STDIO_DRAIN_GRACE_MS = 200;
 const STDIO_DRAIN_MAX_MS = 2_000;
 
 interface RunHooks {
-  readonly onStdout?: (chunk: Buffer) => void;
+  readonly onStdout?: (chunk: Buffer) => unknown;
   readonly onStderrLine?: (line: string) => void;
 }
 
@@ -226,6 +230,10 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
    */
   let extendDrain: (() => void) | undefined;
 
+  /** 受け取り側が処理中の塊（約束を返したときだけ）。ある間は stdout を止めてある。 */
+  let pending: Promise<void> | null = null;
+  let sinkFailure: { readonly error: unknown } | null = null;
+
   const stdoutHead: Buffer[] = [];
   let stdoutHeadBytes = 0;
 
@@ -237,7 +245,28 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
       stdoutHead.push(part);
       stdoutHeadBytes += part.length;
     }
-    hooks.onStdout?.(chunk);
+    if (sinkFailure !== null) return;
+    /*
+     * 受け取り側の処理中に届いた分は、済んでから渡す。stdout は止めてあるが、**git が終了すると
+     * Node が stdio を勝手に再開する**ので、残りの出力が処理中に届くことがある。
+     */
+    const waiting = pending;
+    const accepted = waiting === null ? hooks.onStdout?.(chunk) : waiting.then(() => hooks.onStdout?.(chunk));
+    if (!(accepted instanceof Promise)) return;
+    child.stdout?.pause();
+    const current: Promise<void> = accepted
+      .catch((error: unknown) => {
+        sinkFailure ??= { error };
+        void killTree(child);
+      })
+      .then(() => {
+        if (pending !== current) return;
+        pending = null;
+        // 止めている間に git が終わっていても、残りの出力を読む時間をここから測り直す
+        extendDrain?.();
+        child.stdout?.resume();
+      });
+    pending = current;
   });
 
   child.stderr?.on('data', (chunk: Buffer) => {
@@ -297,7 +326,11 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
 
       const scheduleDrain = (): void => {
         if (drainTimer !== undefined) clearTimeout(drainTimer);
-        drainTimer = setTimeout(() => finish(() => resolve(exitedCode)), STDIO_DRAIN_GRACE_MS);
+        drainTimer = setTimeout(() => {
+          // 受け取り側の都合で読むのを止めている間は、猶予に数えない（済んだ時点で測り直す）
+          if (pending !== null) return;
+          finish(() => resolve(exitedCode));
+        }, STDIO_DRAIN_GRACE_MS);
       };
 
       child.once('error', (err: NodeJS.ErrnoException) => {
@@ -332,11 +365,14 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
       // ただし際限なく延ばすと「孫が延々と喋る」ケースで元の木阿弥なので上限を設ける。
       extendDrain = (): void => {
         if (settled || exitedAt === 0) return;
-        if (Date.now() - exitedAt > STDIO_DRAIN_MAX_MS) return;
+        // 止めながら読む受け取り側では、終了から読み切りまでの長さは相手の速さで決まるので上限を掛けない
+        if (pending === null && Date.now() - exitedAt > STDIO_DRAIN_MAX_MS) return;
         scheduleDrain();
       };
     });
 
+    // 最後の塊が受け取られるまで待つ
+    while (pending !== null) await pending;
     if (hooks.onStderrLine && stderrCarry.length > 0) hooks.onStderrLine(stderrCarry);
     if (timedOut) {
       outcome = 'timeout';
@@ -345,6 +381,11 @@ async function run(cmd: GitCommand, signal: AbortSignal | undefined, hooks: RunH
     if (cancelled) {
       outcome = 'cancelled';
       throw new GitCancelledError();
+    }
+    const failed = sinkFailure as { readonly error: unknown } | null;
+    if (failed !== null) {
+      outcome = 'cancelled';
+      throw failed.error;
     }
 
     outcome = 'exited';

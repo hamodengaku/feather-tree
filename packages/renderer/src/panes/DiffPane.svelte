@@ -15,12 +15,15 @@
   import { rememberScroll } from '../lib/scrollMemory.js';
   import DiffView from '../components/DiffView.svelte';
   import ExcelRowDiffView from '../components/ExcelRowDiffView.svelte';
+  import MediaPreview from '../components/MediaPreview.svelte';
 
   const repo = $derived(shell.repo);
 
   const diff = $derived(repo.tree.diff);
   /** Excel ファイル（決定 33）。行の diff ではなく行単位の比較を出し、Excel モードへの口を添える。 */
   const excelRows = $derived(repo.tree.excelRowDiff);
+  /** 画像・音声（決定 37）。行の差分の代わりに、変更後の中身を出す。 */
+  const media = $derived(repo.tree.media);
   const excelPath = $derived(
     repo.tree.selected !== null && isOpenableExcelPath(repo.tree.selected.path) ? repo.tree.selected.path : null,
   );
@@ -113,13 +116,13 @@
   /**
    * スクロールは**別のファイルを表示したときだけ**先頭へ戻す（lib/scrollMemory.ts）。
    * ステージ済み側と未ステージ側は中身が別物なので「別のファイル」として扱う（fileKey に含む）。
-   * 中身は diff / conflict / Excel の行比較のどれか 1 つ（state/tree.svelte.ts の `DiffContent` で排他）。
+   * 中身は diff / conflict / Excel の行比較 / 画像・音声のどれか 1 つ（state/tree.svelte.ts の `DiffContent` で排他）。
    *
    * 中身を取りに行くのは状態層（`RepoStore.sync`）。タブを見せた・モードに入った・選択を替えたときに、
    * 出ている中身が選択と食い違っていれば取り直す。
    */
   const scrollReady = $derived(
-    !repo.tree.diffLoading && repo.tree.diffIsCurrent && (diff !== null || conflict !== null || excelRows !== null),
+    !repo.tree.diffLoading && repo.tree.diffIsCurrent && (diff !== null || conflict !== null || excelRows !== null || media !== null),
   );
 
   /** 出ている中身が選択中のファイルのものでなければ、中身は出さずに読み込み中として扱う。 */
@@ -212,6 +215,8 @@
       </span>
     {:else if excelRows !== null}
       <span class="meta">HEAD ↔ 作業ツリー（行単位の比較）</span>
+    {:else if media !== null}
+      <span class="meta">{staged ? 'ステージ済み' : combined ? '退避されるもの' : '未ステージ'}・変更後</span>
     {:else if diff !== null}
       <span class="meta">
         {combined ? 'HEAD ↔ 作業ツリー（退避されるもの）' : staged ? 'ステージ済み' : '未ステージ'}
@@ -306,6 +311,10 @@
       {/if}
     {:else if excelRows !== null}
       <ExcelRowDiffView diff={excelRows} />
+    {:else if media !== null}
+      <MediaPreview {media} />
+    {:else if repo.tree.mediaError !== null}
+      <p class="empty">プレビューを読み込めませんでした。{repo.tree.mediaError.message}</p>
     {:else if diff === null}
       <p class="empty">差分はありません。</p>
     {:else}

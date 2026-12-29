@@ -27,6 +27,7 @@ import {
   DEFAULT_PREFERENCES,
   DEFAULT_WORKSPACE,
   SLICES,
+  mediaKindOf,
   type SliceName,
 } from '@feathertree/domain';
 import {
@@ -55,6 +56,7 @@ import {
   type GitIdentityDto,
   type HeadInfoDto,
   type LayoutDto,
+  type MediaPreviewDto,
   type OperationTargetDto,
   type PreferencesDto,
   type RepositorySettingsDto,
@@ -68,6 +70,7 @@ import {
   type UnityNodeDetailDto,
   type UnityNodeDto,
   type UnityViewDto,
+  type UnityViewPageDto,
   type UpdateStateDto,
 } from '@feathertree/ipc';
 import { deferred, flush, type Deferred } from '@feathertree/testkit/async';
@@ -270,6 +273,25 @@ export function logEntry(seq: number, sessionId: string | null, args: string[] =
 }
 
 export const HEAD: HeadInfoDto = { oid: 'abc', branch: 'main', detached: false, upstream: null, ahead: 0, behind: 0 };
+
+function withoutEntries(conflict: NonNullable<UnityViewDto['conflict']>) {
+  const { ours, theirs, worktreeHasMarkers, resolvable, token, units } = conflict;
+  return { ours, theirs, worktreeHasMarkers, resolvable, token, units };
+}
+
+export function mediaFor(path: string, over: Partial<MediaPreviewDto> = {}): MediaPreviewDto {
+  return {
+    path,
+    kind: mediaKindOf(path) ?? 'image',
+    state: 'ok',
+    url: 'ft-media://preview/' + encodeURIComponent(path),
+    bytes: 2048,
+    width: 64,
+    height: 32,
+    detail: null,
+    ...over,
+  };
+}
 
 function diffFor(path: string): FileDiffDto {
   return { path, oldPath: null, binary: false, hunks: [], truncated: false, hunkStageable: true };
@@ -556,6 +578,8 @@ export class FakeApi {
   /** 契約から組んだ、本物と同じ形の橋。 */
   readonly api: Bridge;
   readonly calls: Call[] = [];
+  /** `unity.getView` が小分けにした中身（番号順）。 */
+  readonly #unityViews: UnityViewPageDto[][] = [];
 
   sessions: SessionDto[] = [
     { id: 's1', root: 'D:/repo-one', displayName: 'repo-one' },
@@ -970,6 +994,8 @@ export class FakeApi {
       },
 
       'diff.get': ({ path }) => ok(diffFor(path)),
+      'diff.getMedia': ({ path }) => ok(mediaFor(path)),
+      'diff.releaseMedia': () => ok(null),
       'diff.getConflict': ({ session, path }): Result<ConflictFileDto | null> =>
         ok({ path, binary: false, malformed: false, sections: this.repo(session).conflictSections, truncated: false }),
       'diff.resolveConflict': (input, later) => {
@@ -978,7 +1004,25 @@ export class FakeApi {
         return succeed('diff.resolveConflict', input, later, { remaining: repo.conflictSections.length });
       },
 
-      'unity.getView': ({ session, path, staged }) => ok(this.repo(session).unityViewFor(path, staged)),
+      'unity.getView': ({ session, path, staged }) => {
+        const { nodes, conflict, anim, ...head } = this.repo(session).unityViewFor(path, staged);
+        const view = 'view-' + String(this.#unityViews.length);
+        // ノードは 2 枚に分ける（継ぎ足しが要ることを、どのテストでも通す）
+        const half = Math.ceil(nodes.length / 2);
+        this.#unityViews.push([
+          { nodes: nodes.slice(0, half), entries: conflict?.entries ?? [], curves: anim?.curves ?? [] },
+          { nodes: nodes.slice(half), entries: [], curves: [] },
+        ]);
+        return ok({
+          ...head,
+          view,
+          pages: 2,
+          conflict: conflict === null ? null : withoutEntries(conflict),
+          anim: anim === null ? null : { summary: anim.summary },
+        });
+      },
+      'unity.getPage': ({ view, page }) =>
+        ok(this.#unityViews[Number(view.slice('view-'.length))]?.[page] ?? { nodes: [], entries: [], curves: [] }),
       'unity.getNode': ({ session, nodeId }) => ok(this.repo(session).unityDetails.get(nodeId) ?? null),
       'unity.getKey': ({ session, curveId, key }) =>
         ok(this.repo(session).unityKeyDetails.get(curveId + '@' + String(key)) ?? null),

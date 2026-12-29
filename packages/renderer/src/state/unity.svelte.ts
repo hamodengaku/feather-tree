@@ -9,6 +9,7 @@ import type {
 } from '@feathertree/ipc';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { Resource } from '../lib/resource.svelte.js';
+import { loadUnityView } from '../lib/unityPages.js';
 import { initialUnityExpansion } from '../lib/unityTree.js';
 import type { RepoPort } from './ports.js';
 
@@ -97,7 +98,7 @@ export class UnityStore {
     this.#repo = repo;
     const { api } = repo.shell;
     this.#view = new Resource({
-      fetch: ({ path, staged }) => api.unity.getView({ session: repo.sessionId, path, staged }),
+      fetch: ({ path, staged }, signal) => loadUnityView(api, { session: repo.sessionId, path, staged }, signal),
     });
     this.#node = new Resource({
       fetch: ({ path, staged, nodeId }) => api.unity.getNode({ session: repo.sessionId, path, staged, nodeId }),

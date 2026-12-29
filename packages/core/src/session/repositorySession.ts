@@ -37,21 +37,25 @@ import { redactUrl } from '../policy/redactUrl.js';
 import type { AppSettings } from '../settings/schema.js';
 import { pageEntries, type StatusFilter, type StatusPage, type StatusSummary } from './statusView.js';
 import { buildScriptIndex, type ScriptIndex } from './scriptIndex.js';
-import { buildUnityView, unityConflictToken, type UnityView } from './unityView.js';
+import { UnityViews, type UnityHandle } from './unityViews.js';
 import { unityConflictWrite } from './unityConflict.js';
 import type { ConflictSide } from '@feathertree/unity';
-import { buildExcelComparison, excelToken, type ExcelComparison } from './excelView.js';
+import { ExcelViews, type ExcelHandle } from './excelViews.js';
 import { isExcelPath, listExcelFiles, type ExcelFileList } from './excelFiles.js';
-import { excelConflictWrite, type ExcelResolveRequest } from './excelConflict.js';
+import type { ExcelResolveRequest } from './excelConflict.js';
+import { excelConflictWrite } from './excelConflictWrite.js';
+import { MediaPreviews, type MediaContent, type MediaPreview } from './mediaPreview.js';
+import type { OpenDocumentPort } from '../document/protocol.js';
 import type { ConflictTarget } from './conflict/gate.js';
 import { OwnWrites } from './conflict/overwrite.js';
 import { writeConflict, type ConflictExecuted, type ConflictWrite, type ConflictWriteOptions } from './conflict/writer.js';
-import { DEFAULT_LIMITS as DEFAULT_EXCEL_LIMITS } from '@feathertree/excel';
 import { OPERATION_EFFECTS, type OperationName } from './effects.js';
 import { SliceClock, isHeldSlice, type HeldSlice, type Revisions, type SessionChange, type SliceName } from './slices.js';
 
 /** パッチ適用のために diff を取り直すときの行数上限（設定の上限値と同じ）。 */
 const PATCH_MAX_LINES = 200000;
+
+const NO_NAMES: ReadonlyMap<string, string> = new Map();
 
 /**
  * git の実行が「今まさに走っている」ことの通知。
@@ -83,6 +87,8 @@ export interface SessionDeps {
   readonly tempDir: string;
   readonly commandLog: CommandLog;
   readonly settings: () => AppSettings;
+  /** 重いファイルを読む作業スレッドを立てる口（決定 36）。無ければ、それを要る表示だけが失敗する。 */
+  readonly openDocument?: OpenDocumentPort;
   /**
    * git の実行開始と終了。コマンドバーに出すためのもの（決定 26）。
    * 省略可能にしてあるのは、通知先を持たない使い方（テスト・将来の CLI）を壊さないため。
@@ -163,9 +169,9 @@ export class RepositorySession {
    * Unity モードのビュー（決定 32）。**セッションあたり 1 件だけ**持つ。
    *
    * LRU にすらしないのは、100MB のシーンを 2 側ぶん抱えると
-   * それだけでヒープが数百 MB になるため（F-1）。別のファイルを選んだ時点で捨てる。
+   * それだけでメモリが数百 MB になるため（F-1）。別のファイルを選んだ時点で、作業スレッドごと捨てる。
    */
-  #unityView: UnityView | null = null;
+  readonly #unity: UnityViews;
   /**
    * 未マージの解消（テキスト・CSV・ブック・Unity）で最後に書いた中身の指紋（パスごと。conflict/overwrite.ts）。
    * 同じなら次の書き出しで上書きの確認を出さない。以前は Unity だけが持っていた（論点 8 で Excel も揃えた）。
@@ -181,18 +187,13 @@ export class RepositorySession {
   #scriptIndex: ScriptIndex | null = null;
   /** 索引を作り直した回数。Unity のビューには名前が焼き付くので、キャッシュの鍵に含める。 */
   #scriptIndexVersion = 0;
-  /** いまの Unity のビューを作ったときの索引の版。 */
-  #unityViewIndexVersion = 0;
 
   /**
    * Excel 差分の比較（決定 33）。**セッションあたり 1 件だけ**持つ（Unity と同じ理由）。
-   *
-   * `#excelGen` は組み立てを始めるたびに進める世代。組み終わったとき世代が進んでいれば、
-   * 後から始まった組み立てがあるということなので、自分の結果をキャッシュに書かない
-   * （遅れて終わった古い組み立てに、新しい結果を上書きさせない）。
    */
-  #excel: ExcelComparison | null = null;
-  #excelGen = 0;
+  readonly #excel: ExcelViews;
+  /** 画像・音声のプレビュー（決定 37）。最新の 1 件だけを持つ。 */
+  readonly #media: MediaPreviews;
 
   readonly #listeners = new Set<(change: SessionChange) => void>();
 
@@ -200,6 +201,9 @@ export class RepositorySession {
     this.id = id;
     this.#root = root;
     this.#deps = deps;
+    this.#media = new MediaPreviews(this, deps.openDocument);
+    this.#unity = new UnityViews(this, deps.openDocument);
+    this.#excel = new ExcelViews(this, deps.openDocument);
     this.#observe = this.#createObserver();
   }
 
@@ -491,6 +495,11 @@ export class RepositorySession {
     return this.#deps.settings().preferences.diffContextLines;
   }
 
+  /** `getDiffForPatch` の diff の条件。 */
+  get patchDiffOptions(): { readonly contextLines: number; readonly maxLines: number } {
+    return { contextLines: this.diffContextLines, maxLines: PATCH_MAX_LINES };
+  }
+
   /**
    * パッチ適用の直前に取り直す diff（対応表 #33 / #34）。
    *
@@ -504,9 +513,9 @@ export class RepositorySession {
     signal?: AbortSignal,
     patch: { readonly bytewise?: boolean } = {},
   ): Promise<FileDiff | null> {
-    const settings = this.#deps.settings().preferences;
+    // Unity のビューが座標を引く diff（`patchDiffOptions`）と条件を揃える（hunk の添字が食い違わないように）
     // bytewise: パッチを組む直前の取り直しでは、出力のバイト列のままの写しも付ける（UTF-8 でないファイルを壊さない）
-    const options = { contextLines: settings.diffContextLines, maxLines: PATCH_MAX_LINES, bytewise: patch.bytewise === true };
+    const options = { ...this.patchDiffOptions, bytewise: patch.bytewise === true };
 
     // 未追跡は表示と同じ合成 diff を返す。preamble が空なので
     // 呼び出し側の canBuildPatch が「パッチ生成不可」と正しく答えられる
@@ -521,40 +530,19 @@ export class RepositorySession {
   }
 
   /**
-   * Unity モードのビュー（決定 32）。
-   *
-   * 鍵は**パス・ステージ側・作業ツリーの世代・索引の版**。世代が進む（＝何かをステージした、更新した、
-   * 作業ツリーへ書いた）と作り直すので、古い座標のまま当てることが起きない。
+   * Unity モードのビュー（決定 32）。解析したものは作業スレッドにある（決定 36）。
+   * 索引（要件 11）がまだ無ければ、名前は `MonoBehaviour (a1b2c3d4)` のままになる。
    */
-  async getUnityView(path: string, staged: boolean, signal?: AbortSignal): Promise<UnityView> {
-    this.#dropExcel();
-    const cached = this.#unityView;
-    if (
-      cached !== null &&
-      cached.path === path &&
-      cached.staged === staged &&
-      cached.worktreeRev === this.worktreeRev &&
-      this.#unityViewIndexVersion === this.#scriptIndexVersion
-    ) {
-      return cached;
-    }
-    // 先に捨てる。組み立てに失敗しても古いものが残らないようにする
-    this.#unityView = null;
-    const indexVersion = this.#scriptIndexVersion;
-    const view = await buildUnityView(this, path, staged, signal, this.#resolveGuid);
-    this.#unityView = view;
-    this.#unityViewIndexVersion = indexVersion;
-    return view;
+  async getUnityView(path: string, staged: boolean, signal?: AbortSignal): Promise<UnityHandle> {
+    this.#excel.release();
+    const names = { version: this.#scriptIndexVersion, names: this.#scriptIndex?.names ?? NO_NAMES };
+    return this.#unity.open(path, staged, names, signal);
   }
 
-  /**
-   * guid からスクリプト名 / Prefab 名を引く（要件 11）。
-   *
-   * 索引がまだ無ければ常に null を返し、表示は `MonoBehaviour (a1b2c3d4)` のままになる。
-   * `this` に縛った矢印関数にしてあるのは、そのまま `buildUnityView` へ渡すため。
-   */
-  readonly #resolveGuid = (guid: string): string | null =>
-    this.#scriptIndex?.names.get(guid) ?? null;
+  /** 小分けの続きを求める番号から、いま持っているビューを引く。手放していれば null。 */
+  unityViewById(id: string): UnityHandle | null {
+    return this.#unity.byId(id);
+  }
 
   /**
    * リポジトリ内の `*.meta` を走査して guid の索引を作る（要件 11）。**git は 0 プロセス。**
@@ -576,10 +564,8 @@ export class RepositorySession {
   }
 
   /** トークンが今の未マージビューを指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */
-  unityConflictByToken(path: string, token: string): UnityView | null {
-    const cached = this.#unityView;
-    if (cached === null || cached.path !== path || cached.worktreeRev !== this.worktreeRev) return null;
-    return unityConflictToken(cached) === token ? cached : null;
+  unityConflictByToken(path: string, token: string): UnityHandle | null {
+    return this.#unity.byToken(path, token);
   }
 
   /**
@@ -590,11 +576,11 @@ export class RepositorySession {
    */
   async resolveUnityConflict(
     target: ConflictTarget,
-    view: UnityView,
+    view: UnityHandle,
     choices: ReadonlyMap<string, ConflictSide>,
     options: ConflictWriteOptions = {},
   ): Promise<Revisions> {
-    const { revs } = await this.writeConflict(unityConflictWrite(target, view, choices), options);
+    const { revs } = await view.whileWriting(() => this.writeConflict(unityConflictWrite(target, view, choices), options));
     return revs;
   }
 
@@ -609,7 +595,7 @@ export class RepositorySession {
 
   /** Unity モードを離れたときに持ち物を手放す（100MB を掴み続けない）。 */
   releaseUnityView(): void {
-    this.#unityView = null;
+    this.#unity.release();
   }
 
   /* ---------------------------------------------------------------- Excel 差分（決定 33） */
@@ -619,33 +605,20 @@ export class RepositorySession {
     return listExcelFiles(this.#status);
   }
 
-  /**
-   * Excel の比較（HEAD ↔ 作業ツリー）。鍵は**パスと作業ツリーの世代**。
-   * 世代が進む（更新した・ウィンドウに戻った・作業ツリーへ書いた）と、HEAD 側（#49）から読み直す。
-   */
-  async getExcelComparison(path: string, signal?: AbortSignal): Promise<ExcelComparison> {
-    const cached = this.#excel;
-    if (cached !== null && cached.path === path && cached.worktreeRev === this.worktreeRev) return cached;
-    // 先に捨てる。組み立てに失敗しても古いものが残らないようにする
-    this.#excel = null;
-    this.#unityView = null;
-    const gen = ++this.#excelGen;
-    const built = await buildExcelComparison(this, path, gen, signal);
-    if (this.#excelGen === gen) this.#excel = built;
-    return built;
+  /** Excel の比較（HEAD ↔ 作業ツリー。未マージなら自分側 ↔ 相手側）。開いたブックは作業スレッドにある（決定 36）。 */
+  async getExcelComparison(path: string, signal?: AbortSignal): Promise<ExcelHandle> {
+    this.#unity.release();
+    return this.#excel.open(path, signal);
   }
 
-  /** トークンが今のキャッシュを指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */
-  excelByToken(token: string): ExcelComparison | null {
-    const cached = this.#excel;
-    // 世代が進んだら、作業ツリーも HEAD も変わっているかもしれない。古い比較の行番号で答えない
-    if (cached === null || cached.worktreeRev !== this.worktreeRev) return null;
-    return excelToken(cached) === token ? cached : null;
+  /** トークンが今の比較を指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */
+  excelByToken(token: string): ExcelHandle | null {
+    return this.#excel.byToken(token);
   }
 
-  /** Excel の比較を手放す（モードを離れたとき）。 */
+  /** Excel の比較を手放す（モードを離れたとき）。組み立ての途中でも止める。 */
   releaseExcel(): void {
-    this.#dropExcel();
+    this.#excel.release();
   }
 
   /**
@@ -656,27 +629,18 @@ export class RepositorySession {
    */
   async resolveExcelConflict(
     target: ConflictTarget,
-    view: ExcelComparison,
+    view: ExcelHandle,
     request: ExcelResolveRequest,
     options: ConflictWriteOptions = {},
   ): Promise<Revisions> {
-    const spec = excelConflictWrite(this, target, view, request, DEFAULT_EXCEL_LIMITS.maxFileBytes, options.signal);
-    const { revs } = await this.writeConflict(spec, options);
+    const spec = excelConflictWrite(this, target, view, request, options.signal);
+    const { revs } = await view.whileWriting(() => this.writeConflict(spec, options));
     return revs;
   }
 
   /** 差分モードで Excel 以外のファイルを見たら、抱えているブックを手放す。 */
   #releaseExcelUnless(path: string): void {
-    if (!isExcelPath(path)) this.#dropExcel();
-  }
-
-  /**
-   * 比較を手放す。**世代も進める**——組み立て中の getExcelComparison が後から終わっても、
-   * 手放した後のキャッシュに書き戻さないため（数百 MB のブックが見えないまま残る）。
-   */
-  #dropExcel(): void {
-    this.#excel = null;
-    this.#excelGen += 1;
+    if (!isExcelPath(path)) this.#excel.release();
   }
 
   /**
@@ -685,8 +649,36 @@ export class RepositorySession {
    * **キャッシュを捨てる処理はここ 1 か所。** 操作ごとに「書いたら捨てる」を書かない。
    */
   #dropStaleViews(): void {
-    if (this.#unityView !== null && this.#unityView.worktreeRev !== this.worktreeRev) this.#unityView = null;
-    if (this.#excel !== null && this.#excel.worktreeRev !== this.worktreeRev) this.#dropExcel();
+    this.#unity.dropStale();
+    this.#excel.dropStale();
+  }
+
+  /* ---------------------------------------------------------------- 画像・音声（決定 37） */
+
+  /**
+   * 選んだ画像・音声の、変更後の中身。`staged` は index（対応表 #53）、ほかは作業ツリー（git は 0 プロセス）。
+   * 前の要求が走っていれば、git と作業スレッドごと止める。
+   */
+  getMediaPreview(path: string, side: DiffSide, signal?: AbortSignal): Promise<MediaPreview> {
+    this.#releaseExcelUnless(path);
+    return this.#media.open(path, side, signal);
+  }
+
+  /** `ft-media:` の番号から中身を引く。 */
+  mediaById(id: string): MediaContent | null {
+    return this.#media.find(id);
+  }
+
+  /** プレビューを手放す。走っている読み取りも止める。 */
+  releaseMedia(): Promise<void> {
+    return this.#media.release();
+  }
+
+  /** 作業スレッドと一時ファイルを、すべて手放す（タブを閉じたとき・アプリの終了時。決定 36）。 */
+  releaseDocuments(): Promise<void> {
+    this.#unity.release();
+    this.#excel.release();
+    return this.#media.release();
   }
 
   /* ---------------------------------------------------------------- コミットログ */

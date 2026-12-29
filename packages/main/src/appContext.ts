@@ -7,10 +7,13 @@ import {
   checkGitVersion,
   locateGit,
   locateSsh,
+  removeOrphanedMedia,
+  workerDocuments,
   type AppSettings,
   type CommandStart,
   type GitLocation,
   type GitVersionCheck,
+  type MediaContent,
   type SessionChange,
 } from '@feathertree/core';
 import { ensureDir, resolveTempDir, resolveUserDataDir, type AppPathOptions } from '@feathertree/base-electron';
@@ -141,6 +144,22 @@ export class AppContext {
     }
 
     await this.#resolveSsh();
+    // 異常終了で残った一時ファイルの片付け（決定 37）。起動を待たせない
+    void removeOrphanedMedia(this.tempDir);
+  }
+
+  /** プレビューの番号（`ft-media:`）から中身を引く。どのタブのものかは問わない。 */
+  findMedia(id: string): MediaContent | null {
+    for (const session of this.#sessions?.all() ?? []) {
+      const found = session.mediaById(id);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+
+  /** アプリの終了時。作業スレッドを止め、プレビューの一時ファイルを消す。 */
+  async releaseDocuments(): Promise<void> {
+    await this.#sessions?.releaseDocuments();
   }
 
   /**
@@ -187,6 +206,8 @@ export class AppContext {
         gitPath: this.#git.gitPath,
         sshPath: this.#sshPath,
         tempDir: this.tempDir,
+        // 重いファイルを読む作業スレッド（決定 36）。main の束ねた出力（out/main/）の隣にある
+        openDocument: workerDocuments(join(__dirname, 'documentWorker.js')),
         commandLog: this.commandLog,
         settings: () => this.settings.current,
         // 生成時点では通知先が未設定でも、呼ばれる時には入っている（毎回読み直す）

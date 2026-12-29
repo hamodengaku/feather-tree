@@ -474,6 +474,7 @@ export class AppShell implements ShellPort {
       return;
     }
 
+    this.repo.tree.releaseMedia();
     const repo = this.#repoFor(opened);
     this.sessions = [...this.sessions, opened];
     this.activeId = opened.id;
@@ -504,6 +505,8 @@ export class AppShell implements ShellPort {
     if (id === this.activeId) return;
     const repo = this.#repos.get(id);
     if (repo === undefined) return;
+    // 見えなくなるタブの画像・音声は、読み取りも再生も止める（決定 37）。戻ったときに取り直す
+    this.repo.tree.releaseMedia();
     this.activeId = id;
     // まだ一度も読んでいないタブなら、帯を遅延なしで出す
     await this.updating(

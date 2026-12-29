@@ -3,12 +3,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRepo, GIT_PATH, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
 import {
-  animKeyFor,
   CommandLog,
   DEFAULT_SETTINGS,
   SessionManager,
   SessionOperations,
-  type UnityView,
+  localDocuments,
+  type RepositorySession,
 } from '../src/index.js';
 
 /*
@@ -22,6 +22,14 @@ import {
  */
 
 const LF = String.fromCharCode(10);
+
+/** 小分けを継ぎ足して、ビュー全体を読む。 */
+async function loadView(session: RepositorySession, path: string, staged = false) {
+  const handle = await session.getUnityView(path, staged);
+  const pages = await Promise.all(Array.from({ length: handle.head.pages }, (_, i) => handle.page(i)));
+  return { handle, ...handle.head, nodes: pages.flatMap((p) => p.nodes), curves: pages.flatMap((p) => p.curves) };
+}
+type View = Awaited<ReturnType<typeof loadView>>;
 
 function anim(y05: string, y1: string, editor05: string): string {
   const key = (t: string, y: string): string[] => [
@@ -94,6 +102,7 @@ describe('.anim の Unity モード（決定 32 の 2026-11-26 追記）', () =>
       tempDir: join(dir, '.ft-tmp'),
       commandLog: log,
       settings: () => DEFAULT_SETTINGS,
+      openDocument: localDocuments,
     });
   });
 
@@ -108,13 +117,12 @@ describe('.anim の Unity モード（決定 32 の 2026-11-26 追記）', () =>
     await writeFile(join(dir, 'Run.anim'), edited);
   }
 
-  function keyIndex(view: UnityView, time: string): number {
-    const curve = view.anim?.curves.find((c) => c.kind === 'position');
-    return curve?.keys.findIndex((k) => k.timeText === time) ?? -1;
+  function keyIndex(view: View, time: number): number {
+    return view.curves.find((c) => c.kind === 'position')?.times.indexOf(time) ?? -1;
   }
 
-  function positionId(view: UnityView): string {
-    return view.anim?.curves.find((c) => c.kind === 'position')?.id ?? '';
+  function positionId(view: View): string {
+    return view.curves.find((c) => c.kind === 'position')?.id ?? '';
   }
 
   it('ドープシートの材料を組み、打つ git は Prefab と同じ', async () => {
@@ -122,17 +130,17 @@ describe('.anim の Unity モード（決定 32 の 2026-11-26 追記）', () =>
     const session = await manager.open(dir);
 
     const before = log.size;
-    const view = await session.getUnityView('Run.anim', false);
+    const view = await loadView(session, 'Run.anim');
     const args = log.recent(log.size - before).reverse().map((e) => logLabel(e)[0] ?? '');
     expect(args).toEqual(['show', 'read-worktree', 'diff']);
 
     expect(view.format).toBe('anim');
     expect(view.nodes).toEqual([]);
     expect(view.stageable).toBe(true);
-    const position = view.anim?.curves.find((c) => c.kind === 'position');
-    expect(position?.keys.map((k) => k.mark)).toEqual(['same', 'changed', 'same']);
+    const position = view.curves.find((c) => c.kind === 'position');
+    expect(position?.marks).toBe('scs');
     // エディタ用の複製は一覧に出さない
-    expect(view.anim?.curves.map((c) => c.kind)).toEqual(['position']);
+    expect(view.curves.map((c) => c.kind)).toEqual(['position']);
   });
 
   it('1 キーだけステージすると、そのキーと同じ時刻のエディタ用カーブのキーだけが index に入る', async () => {
@@ -140,8 +148,8 @@ describe('.anim の Unity モード（決定 32 の 2026-11-26 追記）', () =>
     const session = await manager.open(dir);
     const ops = new SessionOperations(session);
 
-    const view = await session.getUnityView('Run.anim', false);
-    const detail = animKeyFor(view, positionId(view), keyIndex(view, '0.5'));
+    const view = await loadView(session, 'Run.anim');
+    const detail = await view.handle.key(positionId(view), keyIndex(view, 0.5));
     expect(detail?.rows.find((r) => r.key === 'value.y')).toMatchObject({ before: '1', after: '2', state: 'changed' });
     expect(detail?.alsoStages).toBe(1);
     const selection = detail?.selection ?? null;
@@ -166,8 +174,8 @@ describe('.anim の Unity モード（決定 32 の 2026-11-26 追記）', () =>
   it('変わっていないキーには座標を出さない', async () => {
     await commitThenEdit(anim('1', '0', '1'), anim('2', '0', '2'));
     const session = await manager.open(dir);
-    const view = await session.getUnityView('Run.anim', false);
-    const detail = animKeyFor(view, positionId(view), keyIndex(view, '0'));
+    const view = await loadView(session, 'Run.anim');
+    const detail = await view.handle.key(positionId(view), keyIndex(view, 0));
     expect(detail?.rows.length).toBeGreaterThan(0);
     expect(detail?.selection).toBeNull();
   });
@@ -187,7 +195,7 @@ describe('.anim の Unity モード（決定 32 の 2026-11-26 追記）', () =>
     const session = await manager.open(dir);
     await session.refreshStatus();
     const before = log.size;
-    const view = await session.getUnityView('Run.anim', false);
+    const view = await loadView(session, 'Run.anim');
     expect(log.size).toBe(before);
     expect(view.format).toBe('anim');
     expect(view.anim).toBeNull();

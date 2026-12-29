@@ -272,6 +272,36 @@ export interface DiffHunkDto {
   readonly lines: readonly DiffLineDto[];
 }
 
+/**
+ * 画像・音声のプレビュー（決定 37）。変更後の中身だけ。
+ *  - `absent`          … 変更後が無い（削除）
+ *  - `lfs-pointer`     … LFS の実体が手元に無い
+ *  - `lfs-failed`      … LFS の実体を取り出せなかった（`detail` に git の言い分）
+ *  - `unrecognized`    … 中身が対応している形式ではない
+ *  - `too-many-pixels` … 画素数が多すぎて展開できない
+ *  - `locked`          … 他のアプリが読ませてくれない
+ */
+export type MediaStateDto =
+  | 'ok'
+  | 'absent'
+  | 'lfs-pointer'
+  | 'lfs-failed'
+  | 'unrecognized'
+  | 'too-many-pixels'
+  | 'locked';
+
+export interface MediaPreviewDto {
+  readonly path: string;
+  readonly kind: 'image' | 'audio';
+  readonly state: MediaStateDto;
+  /** 中身を読む URL（`ft-media:`）。`ok` のときだけ。中身が同じなら、取り直しても替わらない。 */
+  readonly url: string | null;
+  readonly bytes: number | null;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly detail: string | null;
+}
+
 export interface FileDiffDto {
   readonly path: string;
   readonly oldPath: string | null;
@@ -450,6 +480,26 @@ export interface UnityViewDto {
   readonly conflict: UnityConflictDto | null;
   /** `.anim` のドープシートの材料（`format === 'anim'` で読めたときだけ非 null）。 */
   readonly anim: UnityAnimDto | null;
+}
+
+/**
+ * `unity.getView` が返す概要。大きくなりうる並び（ヒエラルキー・未マージの内訳・カーブ）は載せず、
+ * `unity.getPage` で小分けに取る（1 回で送ると main と画面が止まる。決定 36）。
+ * 画面は、全部そろってから `UnityViewDto` に組み直して使う（renderer の `lib/unityPages.ts`）。
+ */
+export interface UnityViewHeadDto extends Omit<UnityViewDto, 'nodes' | 'conflict' | 'anim'> {
+  /** `unity.getPage` に添える番号。ビューを作り直すと替わる。 */
+  readonly view: string;
+  readonly pages: number;
+  readonly conflict: Omit<UnityConflictDto, 'entries'> | null;
+  readonly anim: { readonly summary: UnityAnimSummaryDto } | null;
+}
+
+/** 小分けの 1 枚。0 枚目から順に継ぎ足せば全体になる。 */
+export interface UnityViewPageDto {
+  readonly nodes: readonly UnityNodeDto[];
+  readonly entries: readonly UnityConflictEntryDto[];
+  readonly curves: readonly UnityAnimCurveDto[];
 }
 
 /* ---------------------------------------- .anim のドープシート（決定 32 の 2026-11-26 追記） */

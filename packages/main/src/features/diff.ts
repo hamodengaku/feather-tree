@@ -1,7 +1,9 @@
-import { canBuildPatch } from '@feathertree/core';
-import type { FileDiffDto } from '@feathertree/ipc';
+import { canBuildPatch, type MediaPreview } from '@feathertree/core';
+import { mediaKindOf } from '@feathertree/domain';
+import type { FileDiffDto, MediaPreviewDto } from '@feathertree/ipc';
 import { HandlerError } from '../errors.js';
 import type { Host } from '../host/host.js';
+import { mediaUrlOf } from '../media/mediaResponse.js';
 import type { Handlers } from './types.js';
 
 /** git 層の diff のうち、ここで使う分だけの形。 */
@@ -29,6 +31,28 @@ export function toFileDiffDto(diff: DiffLike, hunkStageable: boolean): FileDiffD
   };
 }
 
+/** 中身のあるファイルの場所は載せない（renderer には番号の URL だけを渡す。決定 37）。 */
+function toMediaPreviewDto(preview: MediaPreview): MediaPreviewDto {
+  const { path, kind, state } = preview;
+  const base = { path, kind, state, url: null, bytes: null, width: null, height: null, detail: null };
+  switch (preview.state) {
+    case 'ok': {
+      const { id, bytes, width, height } = preview.content;
+      return { ...base, url: mediaUrlOf(id), bytes, width, height };
+    }
+    case 'too-many-pixels':
+      return { ...base, bytes: preview.bytes, width: preview.width, height: preview.height };
+    case 'lfs-pointer':
+    case 'unrecognized':
+      return { ...base, bytes: preview.bytes };
+    case 'lfs-failed':
+      return { ...base, detail: preview.detail };
+    case 'absent':
+    case 'locked':
+      return base;
+  }
+}
+
 /** 選んだ 1 ファイルの中身（対応表 #18 / #19 / #52）と、未マージのファイルのマーカー（決定 30）。 */
 export function diffHandlers(host: Host): Handlers<'diff'> {
   return {
@@ -39,6 +63,20 @@ export function diffHandlers(host: Host): Handlers<'diff'> {
       if (diff === null) return null;
       // combined（HEAD → 作業ツリー）は index を挟まないので、ステージ／アンステージの相手にならない
       return toFileDiffDto(diff, side !== 'combined' && canBuildPatch(diff) === null);
+    },
+
+    getMedia: async ({ session, path, side }, ctx) => {
+      const target = host.session(session);
+      host.inRoot(target, path);
+      if (mediaKindOf(path) === null) {
+        throw new HandlerError({ kind: 'internal', message: 'プレビューできる形式ではありません。' });
+      }
+      return toMediaPreviewDto(await target.getMediaPreview(path, side, ctx.signal));
+    },
+
+    releaseMedia: async ({ session }) => {
+      await host.session(session).releaseMedia();
+      return null;
     },
 
     /*

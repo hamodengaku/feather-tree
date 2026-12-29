@@ -5,17 +5,20 @@
  */
 
 import {
-  buildRowPage,
-  conflictTargetsOf,
-  cellDetail,
   excelCarryKey,
   excelToken,
-  type ExcelComparison,
-  type ExcelConflict,
+  type CellDetail,
+  type CellStyle,
   type ExcelFileList,
-  type ExcelSide,
+  type ExcelHandle,
+  type ExcelHead,
+  type ExcelSheetHead,
+  type ExcelSheetLayout,
+  type RowDiff,
+  type RowPageEntry,
+  type SheetGeometry,
+  type StyleTable,
 } from '@feathertree/core';
-import type { CellStyle, RowDiff, SheetComparison, SheetGeometry, SheetInfo, StyleTable } from '@feathertree/core';
 import type {
   ExcelCellDetailDto,
   ExcelCellStyleDto,
@@ -45,36 +48,42 @@ export function toExcelFileListDto(list: ExcelFileList): ExcelFileListDto {
   };
 }
 
-function toSideDto(side: ExcelSide): ExcelSideDto {
+function toSideDto(side: ExcelHead['old']): ExcelSideDto {
   return { state: side.state, bytes: side.bytes, detail: side.detail };
 }
 
-function isHidden(sheet: SheetInfo | null): boolean {
-  return sheet !== null && sheet.state !== 'visible';
-}
-
-function toSheetSummary(sheet: SheetComparison): ExcelSheetSummaryDto {
-  const kind = sheet.new?.kind ?? sheet.old?.kind ?? 'other';
-  return {
+/** 未マージなら、シートごとの決めるべき所・採れない所を添える（決定 34。セル単位に採れなければ null）。 */
+function toSheetSummary(sheet: ExcelSheetHead, unmerged: boolean): ExcelSheetSummaryDto {
+  const { targets } = sheet;
+  // 行と列の数は main の検査用なので載せない
+  const summary = {
     index: sheet.index,
-    oldName: sheet.old?.name ?? null,
-    newName: sheet.new?.name ?? null,
+    oldName: sheet.oldName,
+    newName: sheet.newName,
     mark: sheet.mark,
     renamed: sheet.renamed,
-    kind,
-    hidden: isHidden(sheet.old) || isHidden(sheet.new),
-    oldProblem: sheet.old?.problem ?? null,
-    newProblem: sheet.new?.problem ?? null,
-    changedRows: sheet.changedRowCount,
+    kind: sheet.kind,
+    hidden: sheet.hidden,
+    oldProblem: sheet.oldProblem,
+    newProblem: sheet.newProblem,
+    changedRows: sheet.changedRows,
     addedRows: sheet.addedRows,
     removedRows: sheet.removedRows,
     changedCells: sheet.changedCells,
     positional: sheet.positional,
-    columnsTruncated: sheet.old?.data?.columnsTruncated === true || sheet.new?.data?.columnsTruncated === true,
+    columnsTruncated: sheet.columnsTruncated,
+  };
+  if (!unmerged) return summary;
+  return {
+    ...summary,
+    conflict:
+      targets === null
+        ? null
+        : { cells: targets.cells, rows: targets.rows, blocked: targets.blocked, bothBlocked: targets.bothBlocked },
   };
 }
 
-function toConflictDto(conflict: ExcelConflict | null): ExcelConflictDto | null {
+function toConflictDto(conflict: ExcelHead['conflict']): ExcelConflictDto | null {
   if (conflict === null) return null;
   return {
     source: conflict.source,
@@ -85,32 +94,17 @@ function toConflictDto(conflict: ExcelConflict | null): ExcelConflictDto | null 
   };
 }
 
-/** 未マージでセル単位に採れるとき、シートごとの決めるべき所・採れない所を添える（決定 34）。 */
-function withConflictTargets(view: ExcelComparison, sheets: ExcelSheetSummaryDto[]): ExcelSheetSummaryDto[] {
-  if (view.conflict === null) return sheets;
-  const targets = conflictTargetsOf(view);
-  return sheets.map((summary, i) => {
-    const t = targets?.[i];
-    return {
-      ...summary,
-      conflict:
-        t === undefined
-          ? null
-          : { cells: [...t.cells], rows: [...t.rows], blocked: t.blocked.map((b) => ({ ...b })), bothBlocked: t.bothBlocked },
-    };
-  });
-}
-
-export function toExcelViewDto(view: ExcelComparison): ExcelViewDto {
+export function toExcelViewDto(view: ExcelHandle): ExcelViewDto {
+  const { head } = view;
   return {
     token: excelToken(view),
     path: view.path,
     headPath: view.headPath,
-    old: toSideDto(view.old),
-    new: toSideDto(view.new),
-    sheets: withConflictTargets(view, view.comparison.sheets.map(toSheetSummary)),
-    vbaChanged: view.comparison.vbaChanged,
-    conflict: toConflictDto(view.conflict),
+    old: toSideDto(head.old),
+    new: toSideDto(head.new),
+    sheets: head.sheets.map((sheet) => toSheetSummary(sheet, head.conflict !== null)),
+    vbaChanged: head.vbaChanged,
+    conflict: toConflictDto(head.conflict),
   };
 }
 
@@ -151,9 +145,7 @@ function toSideLayoutDto(g: SheetGeometry['old'], styles: StyleTable | null): Ex
 export function toSheetLayoutDto(
   token: string,
   sheet: number,
-  g: SheetGeometry,
-  oldStyles: StyleTable | null,
-  newStyles: StyleTable | null,
+  { geometry: g, oldStyles, newStyles }: ExcelSheetLayout,
 ): ExcelSheetLayoutDto {
   return {
     token,
@@ -176,16 +168,14 @@ export function toSheetLayoutDto(
 export const EXCEL_ROW_PAGE_LIMIT = 256;
 
 export function toRowPageDto(
-  view: ExcelComparison,
-  sheet: SheetComparison,
+  token: string,
+  sheet: number,
   start: number,
-  count: number,
-  maxColumns: number,
+  rows: readonly RowPageEntry[],
 ): ExcelRowPageDto {
-  const rows = buildRowPage(view.comparison, sheet, start, count, maxColumns);
   return {
-    token: excelToken(view),
-    sheet: sheet.index,
+    token,
+    sheet,
     start,
     rows: rows.map((r) => ({
       old:
@@ -201,17 +191,16 @@ export function toRowPageDto(
   };
 }
 
-export function toCellDetailDto(view: ExcelComparison, sheet: SheetComparison, row: number, col: number): ExcelCellDetailDto {
-  const d = cellDetail(view.comparison, sheet, row, col);
+export function toCellDetailDto(d: CellDetail, row: number, col: number): ExcelCellDetailDto {
   return { row, col, old: d.old, new: d.new, changed: d.changed };
 }
 
-export function toRowDiffDto(view: ExcelComparison, diff: RowDiff): ExcelRowDiffDto {
+export function toRowDiffDto(view: ExcelHandle, diff: RowDiff): ExcelRowDiffDto {
   return {
     token: excelToken(view),
     path: view.path,
-    old: toSideDto(view.old),
-    new: toSideDto(view.new),
+    old: toSideDto(view.head.old),
+    new: toSideDto(view.head.new),
     sheets: diff.sheets.map((s) => ({
       index: s.index,
       oldName: s.oldName,

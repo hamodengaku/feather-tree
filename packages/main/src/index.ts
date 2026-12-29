@@ -1,10 +1,11 @@
 import { join } from 'node:path';
-import { app, BrowserWindow, Menu } from 'electron';
+import { app, BrowserWindow, Menu, protocol } from 'electron';
 import { augmentPathForMac, killAllGitProcesses, runningGitCount } from '@feathertree/core';
 import { hardenWindow, titleBarOverlayOptions, writeStartupMetrics } from '@feathertree/base-electron';
 import { AppContext } from './appContext.js';
 import { toCommandLogEntryDto } from './features/commandLogDto.js';
 import { registerHost } from './host/electron.js';
+import { MEDIA_SCHEME, mediaResponse } from './media/mediaResponse.js';
 import { sessionChangeNotifier } from './host/notifications.js';
 import { STARTUP_UPDATE_CHECK_DELAY_MS } from './updateCheck.js';
 import { WINDOW_BACKGROUND, chromeFor } from './windowChrome.js';
@@ -29,6 +30,10 @@ if (augmentedPath !== undefined) process.env['PATH'] = augmentedPath;
 // 既定の %APPDATA% は使わない（docs/01-architecture.md 10 章）。
 const context = new AppContext();
 app.setPath('userData', context.userDataDir);
+
+// 画像・音声の中身を渡す URL（決定 37）。これも app.whenReady() より前に呼ぶ必要がある。
+// stream が無いと、音声の再生位置を動かせない
+protocol.registerSchemesAsPrivileged([{ scheme: MEDIA_SCHEME, privileges: { standard: true, secure: true, stream: true } }]);
 
 /**
  * 開発モードのウィンドウアイコン。
@@ -229,6 +234,7 @@ let shuttingDown = false;
 
 async function stopRunningGit(): Promise<void> {
   host?.abortAll();
+  await context.releaseDocuments();
   if (runningGitCount() === 0) return;
   await killAllGitProcesses();
 }
@@ -237,10 +243,7 @@ app.on('before-quit', (event) => {
   // 再入で無限ループしない。2 回目はそのまま終わらせる
   if (shuttingDown) return;
   shuttingDown = true;
-  if (runningGitCount() === 0) {
-    host?.abortAll();
-    return;
-  }
+  // git が走っていなくても、プレビューの一時ファイルを消すまで待つ（決定 37）
   event.preventDefault();
   void stopRunningGit().finally(() => app.quit());
 });
@@ -285,6 +288,8 @@ void app.whenReady().then(async () => {
   splashShownMs = splashShownAt - processStart;
   // 起動処理が固まっても、閉じるボタンの無い板が残り続けないようにする
   splashSafetyTimer = setTimeout(() => void handOverToMainWindow('safety-timer'), SPLASH_SAFETY_MS);
+
+  protocol.handle(MEDIA_SCHEME, (request) => mediaResponse(request, (id) => context.findMedia(id)));
 
   try {
     await context.initialize();

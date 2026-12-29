@@ -18,10 +18,10 @@
  * index には触れない（解決済みにするのは利用者のステージ。決定 30）。git は組み立てが段を読む（#49）とき以外 0 プロセス。
  */
 
-import { WorktreeFileLockedError, writeWorktreeBytes } from '@feathertree/git';
+import { WorktreeFileLockedError, writeWorktreeBytes, type GitContext } from '@feathertree/git';
 import type { DestructiveAction } from '@feathertree/domain';
 import type { Revisions } from '../slices.js';
-import { contentHash } from '../contentHash.js';
+import { contentHashYielding } from '../contentHash.js';
 import { ConflictUnsupportedError, StaleDiffError } from '../sessionErrors.js';
 import type { ConflictTarget } from './gate.js';
 import { overwriteConfirmation, type OverwriteCheck, type OwnWrites } from './overwrite.js';
@@ -39,6 +39,7 @@ export interface ConflictExecuted<T> {
  * （`.dependency-cruiser.cjs` は型だけの参照も循環に数える）。
  */
 export interface ConflictWriteHost extends ConflictReadSource {
+  context(signal?: AbortSignal): GitContext;
   readonly conflictWrites: OwnWrites;
   /** 効果表の `writeWorktree` で列に並べて実行する（成功でも失敗でも作業ツリーの世代が進む）。 */
   execute<T>(name: 'writeWorktree', run: () => Promise<T>, signal?: AbortSignal): Promise<ConflictExecuted<T>>;
@@ -123,7 +124,7 @@ export async function writeConflict<S, T>(
           throw err;
         }
       });
-      host.conflictWrites.record(path, contentHash(bytes));
+      host.conflictWrites.record(path, await contentHashYielding(bytes));
       return value;
     },
     options.signal,

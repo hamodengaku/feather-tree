@@ -98,6 +98,7 @@ export interface TreePort {
   readonly summary: StatusSummaryDto | null;
   readonly selected: SelectedFile | null;
   syncContent(): Promise<void>;
+  releaseMedia(): void;
   stageHunks(hunks: readonly HunkSelectionDto[]): Promise<void>;
   unstageHunks(hunks: readonly HunkSelectionDto[]): Promise<void>;
 }

@@ -1,4 +1,4 @@
-import { commitPushTarget } from '@feathertree/domain';
+import { commitPushTarget, mediaKindOf } from '@feathertree/domain';
 import type {
   ConflictChoiceDto,
   ConflictFileDto,
@@ -9,6 +9,7 @@ import type {
   FileEntryDto,
   FtErrorDto,
   HunkSelectionDto,
+  MediaPreviewDto,
   OperationTargetDto,
   Result,
   StatusGroupDto,
@@ -39,11 +40,13 @@ export interface Section {
  * - `conflict`   … 未マージのファイルのマーカー。`git diff` は未マージに結合 diff しか出さず、
  *                  マーカーの中身が読めないので、作業ツリーを直接読む（決定 30）
  * - `excel-rows` … Excel / CSV の行単位の比較（決定 33）。HEAD ↔ 作業ツリーで、ステージ済み／未ステージを区別しない
+ * - `media`      … 画像・音声の変更後の中身（決定 37）
  */
 export type DiffContent =
   | { readonly kind: 'text'; readonly diff: FileDiffDto | null }
   | { readonly kind: 'conflict'; readonly conflict: ConflictFileDto | null }
-  | { readonly kind: 'excel-rows'; readonly rows: ExcelRowDiffDto };
+  | { readonly kind: 'excel-rows'; readonly rows: ExcelRowDiffDto }
+  | { readonly kind: 'media'; readonly media: MediaPreviewDto };
 
 /** 変更一覧の 1 回ぶんの取得結果（概要と、3 つの一覧の先頭ページ）。揃えて取り、揃えて写す。 */
 interface StatusSnapshot {
@@ -314,6 +317,7 @@ export class WorktreeStore {
   #clearSelection(): void {
     this.#path = null;
     this.#pickedSide = null;
+    this.releaseMedia();
     this.content.clear();
     this.#repo.unity.clear();
   }
@@ -341,6 +345,7 @@ export class WorktreeStore {
     ) {
       return 'conflict';
     }
+    if (mediaKindOf(file.path) !== null) return 'media';
     return isRowDiffPath(file.path) ? 'excel-rows' : 'text';
   }
 
@@ -356,6 +361,12 @@ export class WorktreeStore {
       const result = await api.excel.getRowDiff({ session, path: key.path });
       return result.ok ? { ok: true, value: { kind: 'excel-rows', rows: result.value } } : result;
     }
+    if (key.kind === 'media') {
+      // `diff.get` は打たない。画像・音声の差分はバイナリ（LFS ならポインタの差分）しか出さない
+      this.#holdsMedia = true;
+      const result = await api.diff.getMedia({ session, path: key.path, side: key.side });
+      return result.ok ? { ok: true, value: { kind: 'media', media: result.value } } : result;
+    }
     const result = await api.diff.get({ session, path: key.path, side: key.side });
     return result.ok ? { ok: true, value: { kind: 'text', diff: result.value } } : result;
   }
@@ -366,7 +377,26 @@ export class WorktreeStore {
    * 中身はファイルを読んで作るので、鍵の世代は「作業ツリーの世代」（status を取り直しても、アプリが書いても進む）。
    */
   syncContent(): Promise<void> {
-    return this.content.ensure(this.#contentKey, String(this.#repo.revs.worktree));
+    const key = this.#contentKey;
+    // 画像・音声どうしの切り替えは main が前の読み取りを止める。それ以外へ移るときは、ここから止めさせる
+    if (key?.kind !== 'media') this.releaseMedia();
+    return this.content.ensure(key, String(this.#repo.revs.worktree));
+  }
+
+  /** main に画像・音声を頼んだままか（読み取り中か、表示中か）。 */
+  #holdsMedia = false;
+
+  /**
+   * 画像・音声のプレビューを手放す（決定 37）。main は走っている読み取り（LFS のダウンロードを含む）を止め、
+   * 一時ファイルを消す。ほかのファイル・ほかのモード・ほかのタブへ移るときに呼ぶ。
+   * 手放すと URL が使えなくなるので、出しているものも捨てる（戻ってきたら取り直す）。
+   */
+  releaseMedia(): void {
+    if (!this.#holdsMedia) return;
+    this.#holdsMedia = false;
+    this.content.clear();
+    const session = this.#repo.id;
+    if (session !== null) void this.#repo.shell.api.diff.releaseMedia({ session });
   }
 
   /**
@@ -397,6 +427,16 @@ export class WorktreeStore {
   get excelRowDiff(): ExcelRowDiffDto | null {
     const shown = this.#shown;
     return shown?.kind === 'excel-rows' ? shown.rows : null;
+  }
+
+  get media(): MediaPreviewDto | null {
+    const shown = this.#shown;
+    return shown?.kind === 'media' ? shown.media : null;
+  }
+
+  /** 画像・音声を取れなかった理由。行の差分と違い「差分はありません」では意味が通らないので、分けて出す。 */
+  get mediaError(): FtErrorDto | null {
+    return this.#contentKey?.kind === 'media' ? this.diffError : null;
   }
 
   /** 選択中のファイルが未マージか（差分ペインの出し分け）。 */

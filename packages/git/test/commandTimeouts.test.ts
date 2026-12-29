@@ -120,6 +120,8 @@ const EXPECTED_TIMEOUT: Readonly<Record<number, string>> = {
   50: 'diff',
   51: 'none',
   52: 'diff',
+  // LFS の大きな実体のダウンロードを途中で切らない（決定 37）
+  53: 'none',
 };
 
 describe('記述子のタイムアウトの区分', () => {

@@ -37,7 +37,7 @@ export type {
 export { classifyGitFailure, classifyGitText } from './execution/failure.js';
 export type { GitFailureReason } from './execution/failure.js';
 export { readWorktreeFile, writeWorktreeFile } from './execution/worktreeFile.js';
-export type { WorktreeRead, WorktreeReadOptions, WorktreeWriteOptions } from './execution/worktreeFile.js';
+export type { WorktreeRead, WorktreeReadContext, WorktreeReadOptions, WorktreeWriteOptions } from './execution/worktreeFile.js';
 export { runGitStream, runGitText, runGitWithProgress } from './execution/spawnGit.js';
 export type { ChunkSink, GitCommand, GitExit } from './execution/spawnGit.js';
 export { killTree } from './execution/killTree.js';
@@ -99,10 +99,13 @@ export {
   readHeadBlobFiltered,
   readWorktreeBytes,
   readWorktreeText,
+  streamBlob,
+  streamBlobFiltered,
+  streamIndexBlobFiltered,
   writeWorktreeBytes,
 } from './commands/blob.js';
-export type { BlobBytes, BlobBytesOptions, BlobRevision, BlobText, FilteredRevision } from './commands/blob.js';
-export { getFileDiff, getUntrackedFileDiff } from './commands/diff.js';
+export type { BlobBytes, BlobBytesOptions, BlobRevision, BlobStreamed, BlobText, FilteredRevision } from './commands/blob.js';
+export { getFileDiff, getUntrackedFileDiff, streamFileDiff } from './commands/diff.js';
 export type { DiffOptions, DiffSide } from './commands/diff.js';
 export {
   applyStash,

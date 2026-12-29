@@ -44,8 +44,13 @@ export class Resource<K, T> {
   readonly #onError: ((error: FtErrorDto, key: K) => void) | undefined;
   readonly #stampOf: ((value: T) => string) | undefined;
 
-  /** 最後に取れた中身。`shows(key)` が偽の間は、前に求めていたものの中身が残っていることがある。 */
-  value = $state<T | null>(null);
+  /**
+   * 最後に取れた中身。`shows(key)` が偽の間は、前に求めていたものの中身が残っていることがある。
+   *
+   * **中身は書き換えない**（丸ごと差し替えるだけ）ので、深くは監視しない。十数万ノードのヒエラルキーを
+   * 1 つずつ監視の対象にすると、並べるだけで画面が止まる（決定 36）。
+   */
+  value = $state.raw<T | null>(null);
   /** 直近の取得の失敗。成功すれば null に戻る。 */
   error = $state<FtErrorDto | null>(null);
   /** 「読み込み中」を出すべきか。同じものの読み直しでは立てない。 */

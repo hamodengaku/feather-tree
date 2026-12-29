@@ -55,6 +55,7 @@ import type {
   ExcelSheetLayoutDto,
   ExcelViewDto,
   FileDiffDto,
+  MediaPreviewDto,
   FocusRefreshPromptEvent,
   FtErrorDto,
   GitIdentityDto,
@@ -75,7 +76,8 @@ import type {
   UnityNodeDetailDto,
   UnityResolveResultDto,
   UnityScriptIndexDto,
-  UnityViewDto,
+  UnityViewHeadDto,
+  UnityViewPageDto,
   UpdateAvailableEvent,
   UpdateStateDto,
 } from '../contract.js';
@@ -194,6 +196,10 @@ const worktree = {
 /** 選んだ 1 ファイルの中身（対応表 #18 / #19 / #52、未マージはマーカーの直接読み）。 */
 const diff = {
   get: query({ session, path: repoPath, side: diffSide }).returns<FileDiffDto | null>(),
+  /** 画像・音声の変更後（決定 37）。中身は載せず、読むための URL を返す。セッションごとに最新の要求だけが生きる。 */
+  getMedia: query({ session, path: repoPath, side: diffSide }).returns<MediaPreviewDto>(),
+  /** プレビューを手放す。走っている読み取り（LFS のダウンロードを含む）も止める。 */
+  releaseMedia: command({ session }).returns<null>(),
   /** 未マージのファイルのマーカーを読む。git は動かない。作業ツリーに無ければ null。 */
   getConflict: query({ session, path: repoPath }).returns<ConflictFileDto | null>(),
   /** 衝突 1 件を採用して作業ツリーへ書き戻す。index には触れない。 */
@@ -213,7 +219,10 @@ const diff = {
 
 /** Unity 差分（決定 32）。 */
 const unity = {
-  getView: query({ session, path: repoPath, staged: boolean() }).returns<UnityViewDto>(),
+  /** 解析して概要を返す。続きは `getPage`。セッションごとに最新の要求だけが生きる（前の解析は止まる）。 */
+  getView: query({ session, path: repoPath, staged: boolean() }).returns<UnityViewHeadDto>(),
+  /** 小分けの 1 枚。ビューが手放されていれば `cancelled`（新しいビューの取得が続くので、失敗として見せない）。 */
+  getPage: query({ session, view: string({ max: 64 }), page: int({ min: 0 }) }).returns<UnityViewPageDto>(),
   getNode: query({ session, path: repoPath, staged: boolean(), nodeId: string({ max: 1024 }) }).returns<UnityNodeDetailDto | null>(),
   /** `.anim` の選んだキー 1 つの表（決定 32 の 2026-11-26 追記）。git は動かない（ビューのキャッシュから作る）。 */
   getKey: query({

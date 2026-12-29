@@ -2,7 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRepo, logLabel, runGit, type TestRepo } from '@feathertree/testkit';
-import type { CommandLogEntryDto } from '@feathertree/ipc';
+import type { CommandLogEntryDto, UnityViewPageDto } from '@feathertree/ipc';
 import { confirmed, createTestHost, failure, unwrap, type TestHost } from './testHost.js';
 
 /*
@@ -69,8 +69,18 @@ describe('Unity モードの窓口', () => {
   const recent = async (limit: number): Promise<readonly CommandLogEntryDto[]> =>
     unwrap(await t.api.diagnostics.commandLog({ limit }));
 
-  const getView = async (id: string, path: string, staged: boolean) =>
-    unwrap(await t.api.unity.getView({ session: id, path, staged }));
+  /** 画面と同じく、小分けを継ぎ足して全体にする。 */
+  const getView = async (id: string, path: string, staged: boolean) => {
+    const { view, pages, conflict, anim, ...head } = unwrap(await t.api.unity.getView({ session: id, path, staged }));
+    const parts: UnityViewPageDto[] = [];
+    for (let page = 0; page < pages; page += 1) parts.push(unwrap(await t.api.unity.getPage({ session: id, view, page })));
+    return {
+      ...head,
+      nodes: parts.flatMap((p) => p.nodes),
+      conflict: conflict === null ? null : { ...conflict, entries: parts.flatMap((p) => p.entries) },
+      anim: anim === null ? null : { ...anim, curves: parts.flatMap((p) => p.curves) },
+    };
+  };
   const getNode = async (id: string, path: string, staged: boolean, nodeId: string) =>
     unwrap(await t.api.unity.getNode({ session: id, path, staged, nodeId }));
 

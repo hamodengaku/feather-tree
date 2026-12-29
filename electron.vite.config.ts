@@ -50,9 +50,18 @@ export default defineConfig(({ command }) => ({
       // 既存の出力へ上書きすると rollup がネイティブクラッシュする（Phase 4 で判明）
       emptyOutDir: true,
       minify: false,
-      lib: { entry: resolve(root, 'packages/main/src/index.ts') },
+      /*
+       * 入口は 2 つ。index が本体、documentWorker が重いファイルを読む作業スレッド（決定 36）。
+       * 作業スレッドはファイルの場所を渡して立てるので、1 つに束ねずに隣へ出す。
+       */
+      lib: {
+        entry: {
+          index: resolve(root, 'packages/main/src/index.ts'),
+          documentWorker: resolve(root, 'packages/main/src/documentWorker.ts'),
+        },
+      },
       rollupOptions: {
-        output: { format: 'cjs', entryFileNames: 'index.js' },
+        output: { format: 'cjs', entryFileNames: '[name].js' },
       },
     },
   },

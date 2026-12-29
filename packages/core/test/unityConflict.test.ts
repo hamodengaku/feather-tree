@@ -6,13 +6,13 @@ import {
   CommandLog,
   ConflictUnsupportedError,
   DEFAULT_SETTINGS,
-  rowsFor,
   SessionManager,
   SessionOperations,
   StaleDiffError,
   assertConflictTarget,
   type RepositorySession,
-  type UnityView,
+  localDocuments,
+  type UnityHandle,
 } from '../src/index.js';
 
 /*
@@ -29,6 +29,13 @@ import {
  */
 
 const LF = String.fromCharCode(10);
+
+/** 小分けを継ぎ足して、ビュー全体を読む。 */
+async function loadView(session: RepositorySession, path: string, staged = false) {
+  const handle = await session.getUnityView(path, staged);
+  const pages = await Promise.all(Array.from({ length: handle.head.pages }, (_, i) => handle.page(i)));
+  return { handle, ...handle.head, nodes: pages.flatMap((p) => p.nodes), curves: pages.flatMap((p) => p.curves) };
+}
 
 /** GameObject + Transform の Prefab。名前と拡大率を差し替えて「編集」を作る。 */
 function prefab(name: string, scale: string): string {
@@ -67,6 +74,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
       tempDir: join(dir, '.ft-tmp'),
       commandLog: log,
       settings: () => DEFAULT_SETTINGS,
+      openDocument: localDocuments,
     });
   });
 
@@ -101,7 +109,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
   /** main の窓口と同じ順で書き出す: 共通の門 → （確認）→ 骨格。思わぬ確認は落とす。 */
   async function resolve(
     session: RepositorySession,
-    view: UnityView,
+    { handle: view }: { readonly handle: UnityHandle },
     choices: ReadonlyMap<string, 'ours' | 'theirs'>,
     confirm: (action: string) => void = (action) => {
       throw new Error('思わぬ確認: ' + action);
@@ -121,24 +129,24 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     const session = await manager.open(dir);
     expect(await unmerged(session, 'P.prefab')).toBe(true);
 
-    const { value: view, args } = await logged(() => session.getUnityView('P.prefab', false));
+    const { value: view, args } = await logged(() => loadView(session, 'P.prefab'));
     expect(args).toEqual(['show', 'show', 'read-worktree', 'show']);
     expect(view.format).toBe('yaml');
     expect(view.stageable).toBe(false);
     expect(view.refusal).toBe('conflict');
     expect(view.conflict).toMatchObject({ ours: 'present', theirs: 'present', worktreeHasMarkers: true, worktree: 'markers' });
     // GameObject と Transform の両方を両側が変えた → GameObject（100）だけが選ぶ単位
-    expect(view.conflict?.plan?.conflictUnits).toEqual(['100']);
+    expect(view.conflict?.units).toEqual(['100']);
 
     // マーカー入りの作業ツリーではなく、両側の YAML から組んでいる（追加だけにならない）
     expect(view.nodes.map((n) => n.id)).toEqual(['100', '101']);
-    const go = rowsFor(view, '100');
+    const go = (await view.handle.node('100'))?.rows ?? [];
     const name = go.find((r) => r.row.key === 'm_Name');
     expect(name?.row.before).toBe('Avatar');
     expect(name?.row.after).toBe('Hero');
     expect(go.every((r) => r.selection === null)).toBe(true);
 
-    const scale = rowsFor(view, '101').find((r) => r.row.key === 'm_LocalScale.x');
+    const scale = (await view.handle.node('101'))?.rows.find((r) => r.row.key === 'm_LocalScale.x');
     expect([scale?.row.before, scale?.row.after]).toEqual(['3', '2']);
 
     // index には触れていない
@@ -150,10 +158,10 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     const session = await manager.open(dir);
     expect(await unmerged(session, 'P.prefab')).toBe(true);
 
-    const view = await session.getUnityView('P.prefab', false);
+    const view = await loadView(session, 'P.prefab');
     expect(view.conflict).toMatchObject({ ours: 'present', theirs: 'absent', worktreeHasMarkers: false });
     // 片側で削除された衝突は GameObject 単位では解消できない
-    expect(view.conflict?.plan).toBeNull();
+    expect(view.conflict?.resolvable).toBe(false);
     expect(view.refusal).toBe('conflict');
     expect(view.nodes.every((n) => n.mark === 'removed')).toBe(true);
   });
@@ -163,15 +171,16 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     await writeFile(join(dir, 'P.prefab'), prefab('Hero', '2'));
     const session = await manager.open(dir);
 
-    const view = await session.getUnityView('P.prefab', false);
+    const view = await loadView(session, 'P.prefab');
     expect(view.conflict?.worktreeHasMarkers).toBe(false);
-    expect(rowsFor(view, '100').find((r) => r.row.key === 'm_Name')?.row.before).toBe('Avatar');
+    const rows = (await view.handle.node('100'))?.rows;
+    expect(rows?.find((r) => r.row.key === 'm_Name')?.row.before).toBe('Avatar');
   });
 
   it('書き出し: 選んだ側で組み立てて作業ツリーへ書き、index は未マージのまま', async () => {
     await conflict('P.prefab', prefab('Player', '1'), prefab('Hero', '2'), prefab('Avatar', '3'));
     const session = await manager.open(dir);
-    const view = await session.getUnityView('P.prefab', false);
+    const view = await loadView(session, 'P.prefab');
 
     const { args } = await logged(() => resolve(session, view,new Map([['100', 'theirs']])));
     // 読み直し（指紋の照合）と書き込みだけ。git は 0 プロセス
@@ -181,7 +190,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     expect(await unmerged(session, 'P.prefab')).toBe(true);
 
     // 書いた後はビューを作り直し、作業ツリーは「相手側と同じ」になる。前回の書き出しとして覚えている
-    const again = await session.getUnityView('P.prefab', false);
+    const again = await loadView(session, 'P.prefab');
     expect(again.conflict?.worktree).toBe('theirs');
     expect(session.conflictWrites.isOwn('P.prefab', again.conflict?.fingerprint ?? '')).toBe(true);
   });
@@ -190,14 +199,14 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
     await conflict('P.prefab', prefab('Player', '1'), prefab('Hero', '2'), prefab('Avatar', '3'));
     await writeFile(join(dir, 'P.prefab'), prefab('ByHand', '9'));
     const session = await manager.open(dir);
-    const edited = await session.getUnityView('P.prefab', false);
+    const edited = await loadView(session, 'P.prefab');
     expect(edited.conflict?.worktree).toBe('neither');
     const asked: string[] = [];
     await resolve(session, edited, new Map([['100', 'ours']]), (action) => asked.push(action));
     expect(asked).toEqual(['overwrite-conflict-worktree']);
 
     // 書いたもの（自分側と同じ）からもう一度書くときは確認しない
-    const mine = await session.getUnityView('P.prefab', false);
+    const mine = await loadView(session, 'P.prefab');
     expect(mine.conflict?.worktree).toBe('ours');
     await resolve(session, mine, new Map([['100', 'theirs']]));
   });
@@ -205,7 +214,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
   it('書き出し: 選び残しがあれば何も書かない', async () => {
     await conflict('P.prefab', prefab('Player', '1'), prefab('Hero', '2'), prefab('Avatar', '3'));
     const session = await manager.open(dir);
-    const view = await session.getUnityView('P.prefab', false);
+    const view = await loadView(session, 'P.prefab');
     const before = await readFile(join(dir, 'P.prefab'), 'utf8');
 
     await expect(resolve(session, view,new Map())).rejects.toBeInstanceOf(ConflictUnsupportedError);
@@ -215,7 +224,7 @@ describe('Unity モードの未マージ表示（決定 32 / M8）', () => {
   it('書き出し: ビューを作った後に作業ツリーが動いていたら書かない', async () => {
     await conflict('P.prefab', prefab('Player', '1'), prefab('Hero', '2'), prefab('Avatar', '3'));
     const session = await manager.open(dir);
-    const view = await session.getUnityView('P.prefab', false);
+    const view = await loadView(session, 'P.prefab');
     await writeFile(join(dir, 'P.prefab'), prefab('Edited', '5'));
 
     await expect(resolve(session, view,new Map([['100', 'ours']]))).rejects.toBeInstanceOf(StaleDiffError);

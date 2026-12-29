@@ -6,19 +6,20 @@ import {
   ConflictUnsupportedError,
   DEFAULT_SETTINGS,
   StaleDiffError,
-  conflictTargetsOf,
-  planXlsxResolution,
   excelToken,
+  localDocuments,
   zlibInflater,
   assertConflictTarget,
   type ExcelCellChoices,
-  type ExcelComparison,
+  type ExcelHandle,
   type ExcelResolveRequest,
   SessionManager,
   type RepositorySession,
 } from '../src/index.js';
 import { TargetIndex } from '@feathertree/domain';
 import { openWorkbook } from '@feathertree/excel';
+import { conflictTargetsOf, planXlsxResolution } from '../src/session/excelConflict.js';
+import { compareStages, type ExcelSideInput } from '../src/session/excelView.js';
 import type { BookSpec } from '@feathertree/testkit/xlsx';
 import { GIT_PATH, createRepo, deflatedXlsx, loggedArgs, type TestRepo } from '@feathertree/testkit';
 
@@ -54,6 +55,7 @@ describe('Excel のコンフリクト（決定 34）', () => {
       tempDir: join(repo.dir, '.ft-tmp'),
       commandLog,
       settings: () => DEFAULT_SETTINGS,
+      openDocument: localDocuments,
     });
   });
 
@@ -66,13 +68,20 @@ describe('Excel のコンフリクト（決定 34）', () => {
     repo.conflict(rel, base, theirs, ours);
   const logged = <T>(f: () => Promise<T>): Promise<{ value: T; args: string[] }> => loggedArgs(commandLog, f);
 
+  /** シート 0 の、揃えた行の並び。 */
+  async function alignment(view: ExcelHandle): Promise<{ readonly state: number[]; readonly old: number[]; readonly new: number[] }> {
+    const geometry = (await view.layout(0))?.geometry;
+    if (geometry === undefined) throw new Error('no sheet');
+    return { state: [...geometry.rowState], old: [...geometry.old.row], new: [...geometry.new.row] };
+  }
+
   /**
    * main の窓口と同じ順で書き戻す: 共通の門 → （確認）→ 骨格。確認が要る場面で `confirm` を渡さなければ、
    * 思わぬ確認として落とす（確認が要らないはずの書き戻しで確認を出していないかも見る）。
    */
   async function resolve(
     session: RepositorySession,
-    view: ExcelComparison,
+    view: ExcelHandle,
     request: ExcelResolveRequest,
     confirm: (action: string) => void = (action) => {
       throw new Error('思わぬ確認: ' + action);
@@ -98,23 +107,21 @@ describe('Excel のコンフリクト（決定 34）', () => {
     const session = await manager.open(dir);
     const { value: view, args } = await logged(() => session.getExcelComparison('d.csv'));
     expect(args).toEqual(['read-worktree']);
-    expect(view.conflict?.source).toBe('markers');
-    expect(view.conflict?.blocks).toBe(1);
-    expect(view.conflict?.cellResolvable).toBe(true);
-    const sheet = view.comparison.sheets[0];
+    expect(view.head.conflict?.source).toBe('markers');
+    expect(view.head.conflict?.blocks).toBe(1);
+    expect(view.head.conflict?.cellResolvable).toBe(true);
+    const sheet = view.head.sheets[0];
     if (sheet === undefined) throw new Error('no sheet');
     expect(sheet.changedCells).toBe(1);
     expect(sheet.addedRows + sheet.removedRows).toBe(0);
-    expect(conflictTargetsOf(view)?.[0]?.cells).toEqual([5, 1]);
+    expect(sheet.targets?.cells).toEqual([5, 1]);
   });
 
   it('CSV をセル単位で採用すると、決めたとおりに継ぎ合わせて書き、index は触らない', async () => {
     await conflict('d.csv', 'id,name,price\n1,a,1\n', 'id,name,price\n1,b,2\n', 'id,name,price\n1,c,3\n');
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('d.csv');
-    const sheet = view.comparison.sheets[0];
-    if (sheet === undefined) throw new Error('no sheet');
-    const row = Array.from(sheet.rowState).findIndex((s) => s !== 0);
+    const row = (await alignment(view)).state.findIndex((s) => s !== 0);
     // 名前は相手側、残り（価格）は自分側
     await expect(
       resolve(session,view, { kind: 'cells', choices: NO_CHOICES }),
@@ -138,7 +145,7 @@ describe('Excel のコンフリクト（決定 34）', () => {
     );
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('d.csv');
-    expect(view.conflict?.source).toBe('markers');
+    expect(view.head.conflict?.source).toBe('markers');
     await resolve(session,view, { kind: 'file', side: 'theirs' });
     expect(await readFile(join(dir, 'd.csv'), 'utf8')).toBe('h\nX-theirs\nm\nm\nm\nY-ours\n');
   });
@@ -148,11 +155,11 @@ describe('Excel のコンフリクト（決定 34）', () => {
     const session = await manager.open(dir);
     const { value: view, args } = await logged(() => session.getExcelComparison('b.xlsx'));
     expect(args).toEqual(['read-worktree', 'cat-file', 'cat-file']);
-    expect(view.conflict?.source).toBe('stages');
-    expect(view.conflict?.worktree).toBe('ours');
+    expect(view.head.conflict?.source).toBe('stages');
+    expect(view.head.conflict?.worktree).toBe('ours');
     // ブックは段の方式でセル単位に採れる（docs/07）
-    expect(view.conflict?.cellResolvable).toBe(true);
-    const sheet = view.comparison.sheets[0];
+    expect(view.head.conflict?.cellResolvable).toBe(true);
+    const sheet = view.head.sheets[0];
     if (sheet === undefined) throw new Error('no sheet');
     expect(sheet.changedCells).toBe(2);
   });
@@ -168,7 +175,7 @@ describe('Excel のコンフリクト（決定 34）', () => {
     expect(Buffer.compare(await readFile(join(dir, 'b.xlsx')), Buffer.from(theirs))).toBe(0);
     expect(session.excelByToken(token)).toBeNull();
     const after = await session.getExcelComparison('b.xlsx');
-    expect(after.conflict?.worktree).toBe('theirs');
+    expect(after.head.conflict?.worktree).toBe('theirs');
     expect(await unmerged(session, 'b.xlsx')).toBe(true);
   });
 
@@ -210,7 +217,7 @@ describe('Excel のコンフリクト（決定 34）', () => {
     await conflict('b.xlsx', deflatedXlsx(book(1000, 'base')), deflatedXlsx(book(1200, 'theirs')), deflatedXlsx(book(900, 'ours')));
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('b.xlsx');
-    expect(view.conflict?.cellResolvable).toBe(true);
+    expect(view.head.conflict?.cellResolvable).toBe(true);
     // 単価（B2）は相手側、備考（C2）は自分側
     const { args } = await logged(() =>
       resolve(session,view, {
@@ -238,13 +245,13 @@ describe('Excel のコンフリクト（決定 34）', () => {
 
     // 書いたブックは自分側とも相手側とも違うが、前回の自分の書き出しなので確認しない（以前の Excel は確認していた）
     const mine = await session.getExcelComparison('b.xlsx');
-    expect(mine.conflict?.worktree).toBe('neither');
+    expect(mine.head.conflict?.worktree).toBe('neither');
     await resolve(session, mine, { kind: 'file', side: 'theirs' });
 
     // 手で編集した（どれとも違う）なら、確認を求める
     await write('b.xlsx', deflatedXlsx(book(777, 'by hand')));
     const edited = await session.getExcelComparison('b.xlsx');
-    expect(edited.conflict?.worktree).toBe('neither');
+    expect(edited.head.conflict?.worktree).toBe('neither');
     const asked: string[] = [];
     await resolve(session, edited, { kind: 'file', side: 'ours' }, (action) => asked.push(action));
     expect(asked).toEqual(['overwrite-conflict-worktree']);
@@ -264,8 +271,8 @@ describe('Excel のコンフリクト（決定 34）', () => {
     );
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('s.csv');
-    expect(view.conflict?.source).toBe('markers');
-    const row = Array.from(view.comparison.sheets[0]?.rowState ?? []).findIndex((s) => s !== 0);
+    expect(view.head.conflict?.source).toBe('markers');
+    const row = (await alignment(view)).state.findIndex((s) => s !== 0);
     // 名前は相手側、値は自分側
     await resolve(session, view, {
       kind: 'cells',
@@ -332,7 +339,7 @@ describe('Excel のコンフリクト（決定 34）', () => {
     );
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('d.csv');
-    const start = Array.from(view.comparison.sheets[0]?.rowState ?? []).findIndex((s) => s !== 0);
+    const start = (await alignment(view)).state.findIndex((s) => s !== 0);
     await resolve(session,view, {
       kind: 'cells',
       choices: { ...NO_CHOICES, hunks: [{ sheet: 0, row: start, end: start + 2, order: 'theirs-ours' }] },
@@ -347,11 +354,9 @@ describe('Excel のコンフリクト（決定 34）', () => {
     await conflict('s.xlsx', deflatedXlsx(base), deflatedXlsx(theirsBook), deflatedXlsx(oursBook));
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('s.xlsx');
-    const sheet = view.comparison.sheets[0];
-    if (sheet === undefined) throw new Error('no sheet');
     // O と T は似ていない（同じ値の列が半分未満）ので片側だけの行 2 つ。合計の行はキャッシュ値が違うので同じブロックに入る。
     // 足された 2 行だけを選んで両方を採用すれば、合計の行は 2 行にならない
-    const start = Array.from(sheet.rowState).findIndex((s) => s !== 0);
+    const start = (await alignment(view)).state.findIndex((s) => s !== 0);
     await resolve(session,view, {
       kind: 'cells',
       // 合計の行は相手側（相手側の SUM の範囲は T の行を含むので、付け替えると O・T の両方を含む）
@@ -372,9 +377,8 @@ describe('Excel のコンフリクト（決定 34）', () => {
     await conflict('p.xlsx', deflatedXlsx(base), deflatedXlsx(theirsBook), deflatedXlsx(oursBook));
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('p.xlsx');
-    const sheet = view.comparison.sheets[0];
-    if (sheet === undefined) throw new Error('no sheet');
-    const tRow = Array.from(sheet.oldRow).findIndex((o, i) => o < 0 && (sheet.newRow[i] ?? -1) >= 0);
+    const rows = await alignment(view);
+    const tRow = rows.old.findIndex((o, i) => o < 0 && (rows.new[i] ?? -1) >= 0);
     await resolve(session,view, {
       kind: 'cells',
       choices: {
@@ -399,9 +403,8 @@ describe('Excel のコンフリクト（決定 34）', () => {
     await conflict('e.csv', 'id,v\n1,a\n', 'id,v\n1,a\n2,t\n', 'id,v\n1,b\n');
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('e.csv');
-    const sheet = view.comparison.sheets[0];
-    if (sheet === undefined) throw new Error('no sheet');
-    const tRow = Array.from(sheet.oldRow).findIndex((o, i) => o < 0 && (sheet.newRow[i] ?? -1) >= 0);
+    const rows = await alignment(view);
+    const tRow = rows.old.findIndex((o, i) => o < 0 && (rows.new[i] ?? -1) >= 0);
     await resolve(session,view, {
       kind: 'cells',
       choices: { ...NO_CHOICES, rest: 'theirs', edits: [{ sheet: 0, row: tRow, col: 1, value: 'x' }] },
@@ -425,23 +428,19 @@ describe('Excel のコンフリクト（決定 34）', () => {
     await conflict('s.xlsx', deflatedXlsx(base), deflatedXlsx(theirsBook), deflatedXlsx(oursBook));
     const session = await manager.open(dir);
     const view = await session.getExcelComparison('s.xlsx');
-    const sheet = view.comparison.sheets[0];
-    const targets = conflictTargetsOf(view)?.[0];
-    if (sheet === undefined || targets === undefined) throw new Error('no sheet');
-    const changed = Array.from(sheet.rowState).flatMap((s, i) => (s === 0 ? [] : [i]));
+    const targets = view.head.sheets[0]?.targets;
+    if (targets == null) throw new Error('no targets');
+    const changed = (await alignment(view)).state.flatMap((s, i) => (s === 0 ? [] : [i]));
     expect(changed.length).toBeGreaterThan(2);
     expect(TargetIndex.of(targets).rows).toEqual(changed);
-    // 同じ比較からは同じものを返す（作り直さない）
-    expect(conflictTargetsOf(view)?.[0]).toBe(targets);
   });
 
   it('行のずらし方が分からないシートでは、両方を採用を断る', async () => {
-    const base: BookSpec = { sheets: [{ name: 'S', rows: [['a', 1], ['z', 9]] }] };
     const theirsBook: BookSpec = { sheets: [{ name: 'S', rows: [['a', 1], ['T', 20], ['z', 9]] }] };
     const oursBook: BookSpec = { sheets: [{ name: 'S', rows: [['a', 1], ['O', 10], ['z', 9]] }] };
-    await conflict('s.xlsx', deflatedXlsx(base), deflatedXlsx(theirsBook), deflatedXlsx(oursBook));
-    const session = await manager.open(dir);
-    const real = await session.getExcelComparison('s.xlsx');
+    const side = (spec: BookSpec): ExcelSideInput => ({ kind: 'bytes', bytes: deflatedXlsx(spec) });
+    const worktree = { state: 'absent', bytes: null, size: 0, fingerprint: 'absent', detail: null } as const;
+    const real = compareStages('s.xlsx', worktree, 'not-csv', side(oursBook), side(theirsBook));
     const conflictInfo = real.conflict;
     const inspection = conflictInfo?.inspection;
     if (conflictInfo == null || inspection == null) throw new Error('no inspection');

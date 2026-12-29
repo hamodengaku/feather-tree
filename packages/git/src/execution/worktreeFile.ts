@@ -48,9 +48,12 @@ export interface WorktreeWriteOptions {
   readonly lockedError?: boolean;
 }
 
+/** 読むのに要る文脈。作業スレッド（決定 36）は git を起動しないので、git のパスなどを持たない。 */
+export type WorktreeReadContext = Pick<GitContext, 'cwd' | 'signal'>;
+
 /** 作業ツリーのファイルを読む。中止は GitCancelledError。 */
 export async function readWorktreeFile(
-  ctx: GitContext,
+  ctx: WorktreeReadContext,
   path: string,
   options: WorktreeReadOptions = {},
 ): Promise<WorktreeRead> {

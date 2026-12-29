@@ -10,8 +10,7 @@ import {
   DEFAULT_SETTINGS,
   SessionManager,
   excelToken,
-  geometryOf,
-  rowDiffOf,
+  localDocuments,
   zlibInflater,
   type RepositorySession,
 } from '../src/index.js';
@@ -49,6 +48,7 @@ describe('Excel の比較（決定 33）', () => {
       tempDir: join(dir, '.ft-tmp'),
       commandLog: log,
       settings: () => DEFAULT_SETTINGS,
+      openDocument: localDocuments,
     });
   });
 
@@ -89,13 +89,14 @@ describe('Excel の比較（決定 33）', () => {
 
     const { value: view, args } = await logged(() => session.getExcelComparison('data/item.xlsx'));
     expect(args).toEqual(['cat-file', 'read-worktree']);
-    expect(view.old.state).toBe('ok');
-    expect(view.new.state).toBe('ok');
-    const sheet = view.comparison.sheets[0];
+    expect(view.head.old.state).toBe('ok');
+    expect(view.head.new.state).toBe('ok');
+    const sheet = view.head.sheets[0];
     expect(sheet?.mark).toBe('changed');
     expect(sheet?.changedCells).toBe(1);
-    expect(geometryOf(view, 0)?.rowCount).toBe(3);
-    expect(rowDiffOf(view, 3).sheets[0]?.hunks).toHaveLength(1);
+    expect((await view.layout(0))?.geometry.rowCount).toBe(3);
+    expect((await view.cell(0, 1, 1)).new).toMatchObject({ raw: '1200' });
+    expect((await view.rowDiff(3)).sheets[0]?.hunks).toHaveLength(1);
   });
 
   it('CSV も同じ経路で比べる（HEAD を #49 で 1 回・作業ツリーは直接。git は増えない）', async () => {
@@ -106,9 +107,9 @@ describe('Excel の比較（決定 33）', () => {
 
     const { value: view, args } = await logged(() => session.getExcelComparison('data/items.csv'));
     expect(args).toEqual(['cat-file', 'read-worktree']);
-    expect(view.old.state).toBe('ok');
-    expect(view.new.state).toBe('ok');
-    const sheet = view.comparison.sheets[0];
+    expect(view.head.old.state).toBe('ok');
+    expect(view.head.new.state).toBe('ok');
+    const sheet = view.head.sheets[0];
     expect(sheet?.mark).toBe('changed');
     expect(sheet?.changedCells).toBe(1);
   });
@@ -137,8 +138,8 @@ describe('Excel の比較（決定 33）', () => {
     const session = await open();
     const untracked = await logged(() => session.getExcelComparison('new.xlsx'));
     expect(untracked.args).toEqual(['read-worktree']);
-    expect(untracked.value.old.state).toBe('absent');
-    expect(untracked.value.comparison.sheets[0]?.mark).toBe('added');
+    expect(untracked.value.head.old.state).toBe('absent');
+    expect(untracked.value.head.sheets[0]?.mark).toBe('added');
 
     await runGit(dir, ['add', 'new.xlsx']);
     await session.refreshStatus();
@@ -152,9 +153,9 @@ describe('Excel の比較（決定 33）', () => {
     await rm(join(dir, 'gone.xlsx'));
     const session = await open();
     const view = await session.getExcelComparison('gone.xlsx');
-    expect(view.old.state).toBe('ok');
-    expect(view.new.state).toBe('absent');
-    expect(view.comparison.sheets[0]?.mark).toBe('removed');
+    expect(view.head.old.state).toBe('ok');
+    expect(view.head.new.state).toBe('absent');
+    expect(view.head.sheets[0]?.mark).toBe('removed');
   });
 
   it('リネームは元のパスで HEAD を読む', async () => {
@@ -164,8 +165,8 @@ describe('Excel の比較（決定 33）', () => {
     const session = await open();
     const view = await session.getExcelComparison('renamed.xlsx');
     expect(view.headPath).toBe('old.xlsx');
-    expect(view.old.state).toBe('ok');
-    expect(view.comparison.sheets[0]?.mark).toBe('same');
+    expect(view.head.old.state).toBe('ok');
+    expect(view.head.sheets[0]?.mark).toBe('same');
   });
 
   it('作業ツリーが LFS のポインタのままなら、その側だけ lfs-pointer', async () => {
@@ -174,8 +175,8 @@ describe('Excel の比較（決定 33）', () => {
     await write('a.xlsx', 'version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 10\n');
     const session = await open();
     const view = await session.getExcelComparison('a.xlsx');
-    expect(view.old.state).toBe('ok');
-    expect(view.new.state).toBe('lfs-pointer');
+    expect(view.head.old.state).toBe('ok');
+    expect(view.head.new.state).toBe('lfs-pointer');
   });
 
   it('smudge が失敗したら（git-lfs が無い等）旧側は lfs-failed で、新側は見せる', async () => {
@@ -189,9 +190,9 @@ describe('Excel の比較（決定 33）', () => {
     await write('.gitattributes', '*.xlsx filter=ftfail\n');
     const session = await open();
     const view = await session.getExcelComparison('a.xlsx');
-    expect(view.old.state).toBe('lfs-failed');
-    expect(view.old.detail).toMatch(/smudge/);
-    expect(view.new.state).toBe('ok');
+    expect(view.head.old.state).toBe('lfs-failed');
+    expect(view.head.old.detail).toMatch(/smudge/);
+    expect(view.head.new.state).toBe('ok');
   });
 
   it('Excel 以外の diff を取ったら、抱えている比較を手放す', async () => {
@@ -208,14 +209,14 @@ describe('Excel の比較（決定 33）', () => {
     expect(session.excelByToken(excelToken(view))).toBeNull();
   });
 
-  it('後から始めた組み立てが勝つ（遅れて終わった古い組み立てはキャッシュに書かない）', async () => {
+  it('別のファイルを求めると、前の組み立てを止める', async () => {
     await write('a.xlsx', xlsx(table(1)));
     await write('b.xlsx', xlsx(table(1)));
     await commit();
     await write('a.xlsx', xlsx(table(2)));
     await write('b.xlsx', xlsx(table(3)));
     const session = await open();
-    const first = session.getExcelComparison('a.xlsx');
+    const first = expect(session.getExcelComparison('a.xlsx')).rejects.toBeInstanceOf(GitCancelledError);
     const second = await session.getExcelComparison('b.xlsx');
     await first;
     expect(session.excelByToken(excelToken(second))).toBe(second);
@@ -238,20 +239,19 @@ describe('Excel の比較（決定 33）', () => {
     const session = await open();
     const { value, args } = await logged(() => session.getExcelComparison('legacy.xls'));
     expect(args).toEqual([]);
-    expect(value.old.state).toBe('encrypted-or-legacy');
-    expect(value.new.state).toBe('encrypted-or-legacy');
-    expect(value.comparison.sheets).toEqual([]);
+    expect(value.head.old.state).toBe('encrypted-or-legacy');
+    expect(value.head.new.state).toBe('encrypted-or-legacy');
+    expect(value.head.sheets).toEqual([]);
   });
 
-  it('組み立て中に手放したら、終わった結果をキャッシュに戻さない', async () => {
+  it('組み立て中に手放したら、そこで止める', async () => {
     await write('a.xlsx', xlsx(table(1)));
     await commit();
     await write('a.xlsx', xlsx(table(2)));
     const session = await open();
-    const building = session.getExcelComparison('a.xlsx');
+    const building = expect(session.getExcelComparison('a.xlsx')).rejects.toBeInstanceOf(GitCancelledError);
     session.releaseExcel();
-    const built = await building;
-    expect(session.excelByToken(excelToken(built))).toBeNull();
+    await building;
   });
 
   it('一覧はロックファイルを除き、.xls は開けない印を付け、ステージと未ステージの両方ある変更も 1 件', async () => {

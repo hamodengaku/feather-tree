@@ -52,6 +52,7 @@ export const MODES: readonly ModeDefinition[] = [
     lists: 'two',
     usesExcelComparison: true,
     sync: (repo) => repo.tree.syncContent(),
+    leave: (repo) => repo.tree.releaseMedia(),
   },
   {
     id: 'log',
@@ -66,6 +67,7 @@ export const MODES: readonly ModeDefinition[] = [
     frame: 'worktree',
     lists: 'combined',
     sync: (repo) => repo.tree.syncContent(),
+    leave: (repo) => repo.tree.releaseMedia(),
   },
   {
     id: 'stash-list',

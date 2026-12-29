@@ -78,13 +78,14 @@ export class ExcelState {
   filesLoading = $state(false);
 
   selectedPath = $state<string | null>(null);
-  view = $state<ExcelViewDto | null>(null);
+  /** 丸ごと差し替えるだけなので、深くは監視しない（`layout` も。数万行の並びを監視の対象にすると重い。決定 36）。 */
+  view = $state.raw<ExcelViewDto | null>(null);
   viewLoading = $state(false);
   error = $state<FtErrorDto | null>(null);
 
   /** 選んでいるシート（ExcelViewDto.sheets の index）。 */
   sheet = $state<number | null>(null);
-  layout = $state<ExcelSheetLayoutDto | null>(null);
+  layout = $state.raw<ExcelSheetLayoutDto | null>(null);
   layoutLoading = $state(false);
   /** 取得済みの行（揃えた行の添字 → 行）。ページ単位で埋まる。 */
   readonly rows = new SvelteMap<number, ExcelRowDto>();

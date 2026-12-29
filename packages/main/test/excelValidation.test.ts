@@ -1,14 +1,12 @@
-import type { SheetComparison } from '@feathertree/core';
 import { describe, expect, it } from 'vitest';
-import { MAX_EDIT_LENGTH, validResolution, validSide } from '../src/features/excelValidation.js';
+import { MAX_EDIT_LENGTH, validResolution, validSide, type SheetSize } from '../src/features/excelValidation.js';
 
 /*
  * Excel のコンフリクトの採用の入力検証（決定 34）。純関数なので git も session も使わない。
- * シートは「揃えた行の数」と「列の数」だけを見るので、その 2 つだけを持つ形で作る。
+ * シートは「揃えた行の数」と「列の数」だけを見る。
  */
 
-const sheet = (rows: number, cols: number): SheetComparison =>
-  ({ oldRow: new Int32Array(rows), colCount: cols }) as unknown as SheetComparison;
+const sheet = (rows: number, cols: number): SheetSize => ({ rowCount: rows, colCount: cols });
 const SHEETS = [sheet(5, 3), sheet(2, 2)];
 const EMPTY = { cells: [], rows: [], cols: [], rest: null };
 

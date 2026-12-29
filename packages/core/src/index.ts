@@ -83,16 +83,9 @@ export type { OperationEffect, OperationName } from './session/effects.js';
 export { BrokenRepositoryError, RestoreTimeoutError, SessionManager, displayNameOf } from './session/sessionManager.js';
 export { buildScriptIndex, EMPTY_SCRIPT_INDEX, extractGuid } from './session/scriptIndex.js';
 export type { ScriptIndex } from './session/scriptIndex.js';
-export {
-  animKeyFor,
-  buildUnityView,
-  isAnimPath,
-  isUnityPath,
-  rowsFor,
-  selectionForNode,
-  unityConflictToken,
-  unityOverwriteCheck,
-} from './session/unityView.js';
+export { isAnimPath, isUnityPath } from './session/unityView.js';
+export { unityConflictToken, unityOverwriteCheck } from './session/unityViews.js';
+export type { UnityHandle } from './session/unityViews.js';
 export { unityConflictWrite } from './session/unityConflict.js';
 // 未マージの解消の共通の骨格（docs/08-refactor-plan.md 4.7）
 export {
@@ -126,40 +119,24 @@ export type {
   UnityFormat,
   UnityRefusal,
   UnityAnimKeyDetail,
+  UnityHead,
+  UnityPage,
   UnityRow,
-  UnityView,
-  UnityViewSource,
 } from './session/unityView.js';
 export type { CloneOutcome, CloneTarget, SessionInfo } from './session/sessionManager.js';
 
 // Excel 差分（決定 33）
-export {
-  buildExcelComparison,
-  excelCarryKey,
-  excelConflictIdentity,
-  excelOverwriteCheck,
-  excelToken,
-  geometryOf,
-  rowDiffOf,
-} from './session/excelView.js';
+export { excelCarryKey, excelOverwriteCheck, excelToken } from './session/excelViews.js';
+export type { ExcelHandle } from './session/excelViews.js';
+export type { ExcelHead, ExcelSheetHead, ExcelSheetLayout } from './session/excelDocument.js';
 export type {
-  ExcelComparison,
-  ExcelConflict,
   ExcelConflictSource,
   ExcelMarkerState,
-  ExcelSide,
   ExcelSideState,
-  ExcelViewSource,
   ExcelWorktreeMatch,
 } from './session/excelView.js';
 // Excel のコンフリクトの採用（決定 34）
-export {
-  MAX_CONFLICT_CELLS,
-  conflictTargetsOf,
-  planCsvResolution,
-  planXlsxResolution,
-  excelConflictWrite,
-} from './session/excelConflict.js';
+export { MAX_CONFLICT_CELLS } from './session/excelConflict.js';
 export type {
   ExcelBlockReason,
   ExcelBlockedTarget,
@@ -169,12 +146,18 @@ export type {
   ExcelConflictTargets,
   ExcelResolveRequest,
 } from './session/excelConflict.js';
+export { removeOrphanedMedia } from './session/mediaPreview.js';
+export type { MediaContent, MediaPreview, MediaState } from './session/mediaPreview.js';
+// 重いファイルを作業スレッドで読む共通の流れ（決定 36）
+export { localDocuments } from './document/localPort.js';
+export { runDocumentWorker, workerDocuments } from './document/workerPort.js';
+export type { OpenDocumentPort } from './document/protocol.js';
 export { isExcelPath, isOpenableExcelPath, listExcelFiles, MAX_EXCEL_FILES } from './session/excelFiles.js';
 export type { ExcelFileEntry, ExcelFileList } from './session/excelFiles.js';
 export { zlibInflater } from './session/zlibInflater.js';
 // main が excel 層を直接知らずに済むよう、DTO への写しに要るものだけを通す
-export { buildRowPage, cellDetail, DEFAULT_LIMITS as EXCEL_LIMITS } from '@feathertree/excel';
-export type { CellStyle, RowDiff, SheetComparison, SheetGeometry, SheetInfo, StyleTable } from '@feathertree/excel';
+export { DEFAULT_LIMITS as EXCEL_LIMITS } from '@feathertree/excel';
+export type { CellDetail, CellStyle, RowDiff, RowPageEntry, SheetGeometry, StyleTable } from '@feathertree/excel';
 
 // クローン（決定 9 / 対応表 #37〜#41）
 export { CloneProgressTracker, parseProgressLine, planStages } from './clone/cloneProgress.js';

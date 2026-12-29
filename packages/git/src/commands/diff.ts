@@ -86,6 +86,22 @@ export async function getFileDiff(
 }
 
 /**
+ * 対応表 #18 / #19 を、**溜めずに**届いた分から渡す（決定 36）。解くのは受け取り側（`parseUnifiedDiff`）。
+ * 文脈行数は `getFileDiff` と同じものを渡すこと（hunk の添字が食い違う）。
+ */
+export async function streamFileDiff(
+  ctx: GitContext,
+  path: string,
+  side: DiffSide,
+  contextLines: number,
+  push: (chunk: Uint8Array) => Promise<void>,
+): Promise<void> {
+  const cmd = DIFF.invoke(ctx, [path, side, contextLines]);
+  const { exit } = await runGitStream(cmd, { push, finish: () => undefined }, ctx.signal);
+  if (exit.code !== 0) throw commandError(cmd, exit);
+}
+
+/**
  * 未追跡ファイルの表示内容（**git は 0 プロセス**）。
  *
  * 未追跡ファイルには diff が存在しない。`git diff --no-index` は呼ばない

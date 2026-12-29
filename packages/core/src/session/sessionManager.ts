@@ -131,6 +131,11 @@ export class SessionManager {
     return [...this.#sessions.values()];
   }
 
+  /** 全タブの作業スレッドと一時ファイルを手放す（アプリの終了時。決定 36）。 */
+  async releaseDocuments(): Promise<void> {
+    await Promise.all(this.all().map((s) => s.releaseDocuments()));
+  }
+
   get(id: string): RepositorySession | null {
     return this.#sessions.get(id) ?? null;
   }
@@ -261,6 +266,7 @@ export class SessionManager {
 
   /** タブを閉じる。保留中のリフレッシュ要求も捨てる。 */
   close(id: string): void {
+    void this.#sessions.get(id)?.releaseDocuments();
     this.#sessions.delete(id);
     this.#coordinator.discard(id);
     if (this.#activeId === id) {

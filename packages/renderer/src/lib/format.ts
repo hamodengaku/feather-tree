@@ -68,6 +68,19 @@ export function formatDuration(ms: number): string {
   return String(seconds) + '秒';
 }
 
+/** ファイルの大きさ。1 KB 未満はバイト、それ以上は KB / MB / GB を小数 1 桁で。 */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return String(bytes) + ' B';
+  const units = ['KB', 'MB', 'GB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return value.toFixed(1) + ' ' + (units[unit] ?? '');
+}
+
 /** 3 桁区切り。toLocaleString は実行環境で揺れるので自前で区切る。 */
 export function formatCount(n: number): string {
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');

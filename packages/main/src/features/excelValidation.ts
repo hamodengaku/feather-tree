@@ -6,12 +6,15 @@
  * パス・未マージであること・トークンの照合は features/excel.ts（共通の門は host の conflictTarget）が持つ。
  */
 
-import { EXCEL_LIMITS, type ExcelCellChoices, type ExcelResolveRequest, type SheetComparison } from '@feathertree/core';
+import { EXCEL_LIMITS, type ExcelCellChoices, type ExcelResolveRequest, type ExcelSheetHead } from '@feathertree/core';
 import type { ExcelBothOrderDto, ExcelCellChoicesDto, ExcelConflictSideDto } from '@feathertree/ipc';
 import { HandlerError } from '../errors.js';
 
 /** 打った値の長さの上限（Excel の 1 セルの上限）。docs/07 7.1。 */
 export const MAX_EDIT_LENGTH = 32767;
+
+/** 座標の検査に使う、シートの大きさ。 */
+export type SheetSize = Pick<ExcelSheetHead, 'rowCount' | 'colCount'>;
 
 const NUL = String.fromCharCode(0);
 
@@ -21,14 +24,14 @@ export function validSide(side: unknown): ExcelConflictSideDto {
 }
 
 /** 採用の指定（ファイル単位 / セル単位）を検証して core の形にする。 */
-export function validResolution(resolution: unknown, sheets: readonly SheetComparison[]): ExcelResolveRequest {
+export function validResolution(resolution: unknown, sheets: readonly SheetSize[]): ExcelResolveRequest {
   const r = resolution as { kind?: unknown; side?: unknown; choices?: unknown } | null | undefined;
   if (r?.kind === 'file') return { kind: 'file', side: validSide(r.side) };
   if (r?.kind !== 'cells') throw new HandlerError({ kind: 'internal', message: '採用の指定が不正です。' });
   return { kind: 'cells', choices: validChoices(r.choices as ExcelCellChoicesDto, sheets) };
 }
 
-function validChoices(choices: ExcelCellChoicesDto, sheets: readonly SheetComparison[]): ExcelCellChoices {
+function validChoices(choices: ExcelCellChoicesDto, sheets: readonly SheetSize[]): ExcelCellChoices {
   const bad = (): never => {
     throw new HandlerError({ kind: 'internal', message: '採用するセルの指定が不正です。' });
   };
@@ -51,9 +54,9 @@ function validChoices(choices: ExcelCellChoicesDto, sheets: readonly SheetCompar
     return bad();
   }
   const validOrder = (o: unknown): ExcelBothOrderDto => (o === 'ours-theirs' || o === 'theirs-ours' ? o : bad());
-  const sheetOf = (n: unknown): SheetComparison => (inRange(n, sheets.length) ? (sheets[n] as SheetComparison) : bad());
-  const rowIn = (s: SheetComparison, r: unknown): number => (inRange(r, s.oldRow.length) ? r : bad());
-  const colIn = (s: SheetComparison, c: unknown): number => (inRange(c, s.colCount) ? c : bad());
+  const sheetOf = (n: unknown): SheetSize => (inRange(n, sheets.length) ? (sheets[n] as SheetSize) : bad());
+  const rowIn = (s: SheetSize, r: unknown): number => (inRange(r, s.rowCount) ? r : bad());
+  const colIn = (s: SheetSize, c: unknown): number => (inRange(c, s.colCount) ? c : bad());
   return {
     cells: cells.map((c) => {
       const s = sheetOf(c?.sheet);
@@ -71,7 +74,7 @@ function validChoices(choices: ExcelCellChoicesDto, sheets: readonly SheetCompar
     hunks: hunks.map((h) => {
       const s = sheetOf(h?.sheet);
       const row = rowIn(s, h.row);
-      const end = Number.isInteger(h.end) && h.end > row && h.end <= s.oldRow.length ? h.end : bad();
+      const end = Number.isInteger(h.end) && h.end > row && h.end <= s.rowCount ? h.end : bad();
       return { sheet: h.sheet, row, end, order: validOrder(h.order) };
     }),
   };

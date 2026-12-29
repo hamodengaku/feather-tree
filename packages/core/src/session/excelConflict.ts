@@ -1,5 +1,6 @@
 /*
- * Excel 差分モードのコンフリクトの採用（決定 34）。作業ツリーへ書き戻すだけで、index には触れない。
+ * Excel 差分モードのコンフリクトの採用（決定 34）の計画と組み立て。**作業スレッドの中で動く**（決定 36）。
+ * 段を読み直して作業ツリーへ書くのは main 側（excelConflictWrite.ts）。index には触れない。
  *
  *   - ファイル単位（ブック・CSV）: 採る側をそのまま書く
  *       - CSV のマーカー方式 … 作業ツリーを読み直し、全ブロックをその側で解いたもの（git は 0）
@@ -8,7 +9,7 @@
  *       - CSV（マーカー方式） … 行ごとの採り方を決め、欄のバイト列を継ぎ合わせる
  *       - ブック（段の方式）  … 行の並び・行の対応を決め、自分側を土台に書き換える（docs/07-xlsx-cell-merge.md）
  *
- * renderer から受け取るのは**座標と側だけ**。本文は main が読み直したものから作る（決定 30 の採用・
+ * renderer から受け取るのは**座標と側だけ**。本文は読み直したものから作る（決定 30 の採用・
  * hunk のステージと同じ。決定「やらないこと」のパッチ文字列の項）。書く直前に作業ツリー（ブックなら両側の段も）を
  * 読み直し、比較を作ったときと同じバイト列か照合する。
  */
@@ -26,7 +27,7 @@ import {
   type SheetComparison,
   type XlsxSheetMerge,
 } from '@feathertree/excel';
-import { readBlobFiltered, scanConflictMarkers, type GitContext } from '@feathertree/git';
+import { scanConflictMarkers } from '@feathertree/git';
 import {
   SheetRules,
   blockedChoicesOf,
@@ -40,11 +41,8 @@ import {
   type ConflictTargets,
 } from '@feathertree/domain';
 import { ConflictUnsupportedError, StaleDiffError } from './sessionErrors.js';
-import { excelOverwriteCheck, hashOf, type ExcelComparison, type ExcelConflict } from './excelView.js';
+import { hashOf, type ExcelComparison, type ExcelConflict } from './excelView.js';
 import { zlibDeflater, zlibInflater } from './zlibInflater.js';
-import type { ConflictTarget } from './conflict/gate.js';
-import { fingerprintIdentity, type ConflictWrite } from './conflict/writer.js';
-import type { ConflictWorktree } from './conflict/worktree.js';
 
 /*
  * 採り方の型と規則は @feathertree/domain（renderer のプレビュー・未決定の数と同じもの）。
@@ -64,13 +62,6 @@ export type ExcelCellChoices = ConflictChoices;
 export type ExcelResolveRequest =
   | { readonly kind: 'file'; readonly side: ExcelConflictSide }
   | { readonly kind: 'cells'; readonly choices: ExcelCellChoices };
-
-/** 書き戻しに要るものだけ。`RepositorySession` がこれを満たす。 */
-export interface ExcelResolveSource {
-  context(signal?: AbortSignal): GitContext;
-  /** git ではない作業（作業ツリーの直接読み書き）を実行ログに載せる包み。git の実行は観測の口が記録する。 */
-  activity<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
-}
 
 export interface CsvPlanResult {
   readonly plans: readonly CsvRowPlan[];
@@ -267,10 +258,16 @@ export function planXlsxResolution(view: ExcelComparison, choices: ExcelCellChoi
   return { sheets, unresolved, blocked: first === null ? null : BLOCK_MESSAGE[first.reason] };
 }
 
+/** 書き出す中身を組み立てる用意。`stages` の段を（その順に）読み直して `finish` に渡すと、バイト列になる。 */
+export interface PreparedCompose {
+  readonly stages: readonly ExcelConflictSide[];
+  finish(stages: ReadonlyMap<ExcelConflictSide, Uint8Array>): Uint8Array;
+}
+
 /**
- * 採用の書き戻しを、未マージの解消の共通の骨格（conflict/writer.ts）に載せる。
+ * 採用の計画を立てる。**段を読み直す前に**、断るべきもの（決まっていない違い・採れない所）を断る。
  *
- *   - 両側を読む … マーカーの方式（CSV）は読み直した作業ツリーのマーカーを解く（走査は git 層の 1 か所）。
+ *   - 両側を読む … マーカーの方式（CSV）は読み直した作業ツリー（`fresh`）のマーカーを解く（走査は git 層の 1 か所）。
  *                  段の方式（ブック・マーカーの読めない CSV）は採る側の段を #49 で読み直す
  *   - 計画する   … `planCsvResolution` / `planXlsxResolution`（行の並びは domain の planSheet）
  *   - 組み立てる … `composeCsv`（欄のバイト列の継ぎ合わせ）/ `mergeXlsx`（土台のブックの書き換え）
@@ -279,103 +276,83 @@ export function planXlsxResolution(view: ExcelComparison, choices: ExcelCellChoi
  *   - 作業ツリー（ブックなら両側の段も）が比較を作ったときと違う → StaleDiffError（取り直してからやり直す）
  *   - 削除された側の採用・セル単位で採れないファイル・決まっていない違い・相手側を採れない所 → ConflictUnsupportedError
  */
-export function excelConflictWrite(
-  source: ExcelResolveSource,
-  target: ConflictTarget,
-  view: ExcelComparison,
-  request: ExcelResolveRequest,
-  maxBytes: number,
-  signal?: AbortSignal,
-): ConflictWrite<ConflictWorktree, void> {
+export function prepareCompose(view: ExcelComparison, request: ExcelResolveRequest, fresh: Uint8Array | null): PreparedCompose {
   const conflict = view.conflict;
   if (conflict === null) throw new ConflictUnsupportedError('このファイルは未マージではありません。');
+  if (conflict.source === 'markers') {
+    const bytes = composeFromMarkers(view, conflict, request, fresh);
+    return { stages: [], finish: () => bytes };
+  }
+  if (request.kind === 'file') {
+    const { side } = request;
+    if ((side === 'ours' ? view.old : view.new).state === 'absent') {
+      throw new ConflictUnsupportedError('この側ではファイルが削除されています。削除は差分モードで行ってください。');
+    }
+    return { stages: [side], finish: (stages) => stageOf(stages, side) };
+  }
+
+  const oursBook = view.old.workbook;
+  const theirsBook = view.new.workbook;
+  if (!conflict.cellResolvable || oursBook === null || theirsBook === null) throw cellsUnsupported();
+  const plan = planXlsxResolution(view, request.choices);
+  if (plan.unresolved > 0) throw unresolvedError(plan.unresolved);
+  if (plan.blocked !== null) throw new ConflictUnsupportedError(plan.blocked);
   return {
-    target,
-    labels: { read: 'read-worktree', write: 'write-worktree' },
-    maxBytes,
-    overwrite: excelOverwriteCheck(view),
-    // 比較を作ってから誰か（Excel・エディタ）が書き換えていれば止める
-    seen: conflict.fingerprint,
-    staleMessage: '表示中の内容が作業ツリーのファイルと食い違っています。取り直してからやり直してください。',
-    identify: fingerprintIdentity,
-    compose: async (fresh) => ({ bytes: await composeExcel(source, view, conflict, request, fresh, maxBytes, signal), value: undefined }),
+    stages: ['ours', 'theirs'],
+    finish: (stages) => {
+      const ours = stageOf(stages, 'ours');
+      const theirs = stageOf(stages, 'theirs');
+      // 比較に使った両側（読み取り済みのブック）と、いま index にある両側が同じか
+      if (hashOf(ours) !== conflict.stageHashes.ours || hashOf(theirs) !== conflict.stageHashes.theirs) {
+        throw new StaleDiffError('index の自分側・相手側が表示中の内容と食い違っています。取り直してからやり直してください。');
+      }
+      try {
+        return mergeXlsx({
+          ours,
+          theirs,
+          oursBook,
+          theirsBook,
+          sheets: plan.sheets,
+          inflate: zlibInflater,
+          deflate: zlibDeflater,
+        });
+      } catch (err) {
+        if (err instanceof XlsxMergeError) throw new ConflictUnsupportedError(err.message);
+        throw err;
+      }
+    },
   };
 }
 
-async function composeExcel(
-  source: ExcelResolveSource,
+function composeFromMarkers(
   view: ExcelComparison,
   conflict: ExcelConflict,
   request: ExcelResolveRequest,
-  fresh: ConflictWorktree,
-  maxBytes: number,
-  signal: AbortSignal | undefined,
-): Promise<Uint8Array> {
-  const ctx = source.context(signal);
-  const path = view.path;
-  const readStage = async (side: ExcelConflictSide): Promise<Uint8Array> => {
-    const read = await readBlobFiltered(ctx, side, path, { maxBytes });
-    if (read === null) throw new StaleDiffError();
-    if (read.kind !== 'ok') throw new ConflictUnsupportedError('大きすぎるため採用できません（上限 100MB）。');
-    return read.bytes;
-  };
+  fresh: Uint8Array | null,
+): Uint8Array {
+  if (fresh === null) throw new StaleDiffError();
+  const split = splitCsvConflict(fresh, scanConflictMarkers(fresh));
+  if (split.kind !== 'split') throw new StaleDiffError();
+  if (request.kind === 'file') return request.side === 'ours' ? split.ours : split.theirs;
+  if (!conflict.cellResolvable) throw cellsUnsupported();
+  // 打った値は、ファイルの文字コード（UTF-8 / Shift_JIS）で書く
+  const encoding = decodeCsv(split.ours)?.encoding ?? null;
+  const { plans, unresolved } = planCsvResolution(view, request.choices, (text) =>
+    encoding === null ? null : encodeCsvField(text, encoding),
+  );
+  if (unresolved > 0) throw unresolvedError(unresolved);
+  return composeCsv(split.ours, split.theirs, plans);
+}
 
-  let bytes: Uint8Array;
-  if (conflict.source === 'markers') {
-    if (fresh.bytes === null) throw new StaleDiffError();
-    const split = splitCsvConflict(fresh.bytes, scanConflictMarkers(fresh.bytes));
-    if (split.kind !== 'split') throw new StaleDiffError();
-    if (request.kind === 'file') {
-      bytes = request.side === 'ours' ? split.ours : split.theirs;
-    } else {
-      if (!conflict.cellResolvable) {
-        throw new ConflictUnsupportedError('このファイルはセル単位では採用できません。ファイル単位で採用してください。');
-      }
-      // 打った値は、ファイルの文字コード（UTF-8 / Shift_JIS）で書く
-      const encoding = decodeCsv(split.ours)?.encoding ?? null;
-      const { plans, unresolved } = planCsvResolution(view, request.choices, (text) =>
-        encoding === null ? null : encodeCsvField(text, encoding),
-      );
-      if (unresolved > 0) throw unresolvedError(unresolved);
-      bytes = composeCsv(split.ours, split.theirs, plans);
-    }
-  } else if (request.kind === 'file') {
-    const side = request.side === 'ours' ? view.old : view.new;
-    if (side.state === 'absent') {
-      throw new ConflictUnsupportedError('この側ではファイルが削除されています。削除は差分モードで行ってください。');
-    }
-    bytes = await readStage(request.side);
-  } else {
-    const oursBook = view.old.workbook;
-    const theirsBook = view.new.workbook;
-    if (!conflict.cellResolvable || oursBook === null || theirsBook === null) {
-      throw new ConflictUnsupportedError('このファイルはセル単位では採用できません。ファイル単位で採用してください。');
-    }
-    const plan = planXlsxResolution(view, request.choices);
-    if (plan.unresolved > 0) throw unresolvedError(plan.unresolved);
-    if (plan.blocked !== null) throw new ConflictUnsupportedError(plan.blocked);
-    // 比較に使った両側（読み取り済みのブック）と、いま index にある両側が同じか
-    const ours = await readStage('ours');
-    const theirs = await readStage('theirs');
-    if (hashOf(ours) !== conflict.stageHashes.ours || hashOf(theirs) !== conflict.stageHashes.theirs) {
-      throw new StaleDiffError('index の自分側・相手側が表示中の内容と食い違っています。取り直してからやり直してください。');
-    }
-    try {
-      bytes = mergeXlsx({
-        ours,
-        theirs,
-        oursBook,
-        theirsBook,
-        sheets: plan.sheets,
-        inflate: zlibInflater,
-        deflate: zlibDeflater,
-      });
-    } catch (err) {
-      if (err instanceof XlsxMergeError) throw new ConflictUnsupportedError(err.message);
-      throw err;
-    }
-  }
+/** 段がもう無い（比較を作った後に index が動いた）なら、表示が古い。 */
+function stageOf(stages: ReadonlyMap<ExcelConflictSide, Uint8Array>, side: ExcelConflictSide): Uint8Array {
+  const bytes = stages.get(side);
+  if (bytes === undefined) throw new StaleDiffError();
   return bytes;
+}
+
+function cellsUnsupported(): ConflictUnsupportedError {
+  return new ConflictUnsupportedError('このファイルはセル単位では採用できません。ファイル単位で採用してください。');
 }
 
 /** 配列の最大値（空なら -1）。100 万行あるので展開して Math.max に渡さない。 */

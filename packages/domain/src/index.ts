@@ -44,6 +44,10 @@ export {
 } from './unityConflict.js';
 export type { UnityConflictEntryLike, UnityConflictLike } from './unityConflict.js';
 
+// 画像・音声のプレビューの対象（決定 37）
+export { MEDIA_EXTENSIONS, mediaKindOf } from './mediaPath.js';
+export type { MediaKind } from './mediaPath.js';
+
 // エラーの種別
 export type { AppErrorKind } from './errors.js';
 

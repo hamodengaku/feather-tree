@@ -1,41 +1,43 @@
 /*
- * Unity モードの「1 ファイルぶんの見え方」を組み立てる（決定 32）。
+ * Unity モードの「1 ファイルぶんの見え方」を組み立てる（決定 32）。**作業スレッドの中で動く**（決定 36）。
  *
- * ここが git 層と unity 層を縫い合わせる唯一の場所で、次の順に進む。
+ * 材料（全文のバイト列・diff の出力）を受け取って、解析し、持ち、聞かれた分だけ答える。git は起動しない。
+ * どの版をどの順に読むかは main 側（unityViews.ts）が決める。
  *
- *   1. 拡張子を見る（`.prefab` / `.unity` 以外はここで終わり）
- *   2. 旧側・新側の**全文**を取る（#48 と作業ツリーの直接読み）
- *   3. **apply が読み直すのと同じ条件の diff**（`getDiffForPatch`）を取る
- *   4. 全文と diff が同じものを指しているか照合する（A-2 / F-6）
- *   5. ヒエラルキーを組んで新旧を重ねる
+ *   1. 旧側・新側の**全文**を解析する（`parse`）
+ *   2. **apply が読み直すのと同じ条件の diff** と照合する（`finish`。A-2 / F-6）
+ *   3. ヒエラルキー・ドープシートの行を、小分けで返す（`page`）
  *
- * 未マージ（コンフリクト中）のファイルだけは 2〜4 を差し替え、旧 = 自分側（`:2:`）・
- * 新 = 相手側（`:3:`）を読んで比べる（`buildConflictView`）。ステージはできない。
+ * 未マージ（コンフリクト中）のファイルだけは、旧 = 自分側（`:2:`）・新 = 相手側（`:3:`）を比べる
+ * （`parseConflict`）。ステージはできない。
  *
  * 表（プロパティの一覧）はここでは作らない。**利用者が選んだ 1 ノードのぶんだけ**
  * `rowsFor` で作る（決定 32 / F-1。全ノードぶん作ると 50MB のシーンで破綻する）。
  */
 
 import {
-  type BlobText,
+  buildAddedFileDiff,
   canBuildPatch,
   type FileDiff,
   hasConflictMarkers,
   looksBinary,
+  parseUnifiedDiff,
   type PatchRefusal,
-  readBlobText,
-  readWorktreeText,
   scanConflictMarkers,
-  type StatusSnapshot,
 } from '@feathertree/git';
 import {
+  type AnimMark,
   buildLineIndex,
   buildRows,
   buildSideTree,
   type ClipSide,
+  type ClipSummary,
   companionKeys,
   companionRows,
   type ConflictPlan,
+  composeResolution,
+  type ComposeProblem,
+  type ConflictSide,
   type GuidResolver,
   isUnityYaml,
   keyRows,
@@ -43,6 +45,7 @@ import {
   linesOfRange,
   mergeClips,
   type MergedClip,
+  type MergedCurve,
   type MergedNode,
   mergeTrees,
   parseUnityFile,
@@ -56,10 +59,8 @@ import {
   type UnityFile,
   verifyAlignment,
 } from '@feathertree/unity';
-import type { GitContext } from '@feathertree/git';
-import { conflictToken } from './conflict/identity.js';
-import type { OverwriteCheck, WorktreeMatch } from './conflict/overwrite.js';
-import { readConflictWorktree, type ConflictWorktree } from './conflict/worktree.js';
+import type { WorktreeMatch } from './conflict/overwrite.js';
+import type { ConflictWorktree } from './conflict/worktree.js';
 
 /** Unity モードが解釈できるファイル。1 か所で決める（増やすときはここだけ）。 */
 const UNITY_EXTENSIONS = ['.prefab', '.unity', '.anim'] as const;
@@ -116,11 +117,8 @@ export interface UnityConflict {
   readonly baseFile: UnityFile | null;
 }
 
+/** 組み上がったもの。作業スレッドの中だけで持つ（main へは出さない）。 */
 export interface UnityView {
-  readonly path: string;
-  readonly staged: boolean;
-  /** 作ったときの作業ツリーの世代（status を取り直しても、作業ツリーへ書いても進む）。これが進んだら作り直す。 */
-  readonly worktreeRev: number;
   readonly format: UnityFormat;
   readonly nodes: readonly MergedNode[];
   readonly stageable: boolean;
@@ -129,8 +127,6 @@ export interface UnityView {
   readonly conflict: UnityConflict | null;
   /** `.anim` の突き合わせ（`format === 'anim'` で読めたときだけ非 null）。 */
   readonly anim: MergedClip | null;
-
-  /* 以下は内部用。renderer へは渡さない（DTO には載せない）。 */
   readonly oldFile: UnityFile | null;
   readonly newFile: UnityFile | null;
   readonly lineIndex: LineIndex | null;
@@ -164,105 +160,327 @@ export interface UnityAnimKeyDetail {
   readonly alsoStages: number;
 }
 
-/** ビューを組み立てるのに要るものだけ。`RepositorySession` がこれを満たす。 */
-export interface UnityViewSource {
-  readonly worktreeRev: number;
-  /** 未マージかどうかを見るための status のスナップショット（git は打たない）。 */
-  readonly snapshot: StatusSnapshot | null;
-  context(signal?: AbortSignal): GitContext;
-  getDiffForPatch(path: string, staged: boolean, signal?: AbortSignal): Promise<FileDiff | null>;
-  /**
-   * git ではない作業（作業ツリーの直接読み）を実行ログに載せる包み。git の実行は文脈（context）の観測の口が
-   * 記録するので、ここには通さない（通すと二重に載る）。
-   */
-  activity<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
+/* ---------------------------------------------------------------- main とやり取りするもの */
+
+/** 最初に返す概要。ヒエラルキー・カーブ・未マージの内訳は `UnityPage` で小分けに返す。 */
+export interface UnityHead {
+  readonly format: UnityFormat;
+  readonly stageable: boolean;
+  readonly refusal: UnityRefusal | null;
+  readonly changedNodeCount: number;
+  /** `page` の枚数。 */
+  readonly pages: number;
+  readonly conflict:
+    | (Omit<UnityConflict, 'plan' | 'baseFile'> & {
+        /** GameObject 単位で解消できるか。 */
+        readonly resolvable: boolean;
+        /** 利用者が側を選ぶ単位。 */
+        readonly units: readonly string[];
+      })
+    | null;
+  readonly anim: { readonly summary: ClipSummary } | null;
 }
 
-export async function buildUnityView(
-  source: UnityViewSource,
-  path: string,
-  staged: boolean,
-  signal?: AbortSignal,
-  resolveGuid?: GuidResolver,
-): Promise<UnityView> {
-  const worktreeRev = source.worktreeRev;
-  const base = { path, staged, worktreeRev, conflict: null, anim: null, oldFile: null, newFile: null, lineIndex: null } as const;
+export interface UnityConflictEntry {
+  readonly id: string;
+  readonly unit: string;
+  /** 自動で決まった側。衝突なら null。 */
+  readonly auto: ConflictSide | null;
+}
 
-  if (!isUnityPath(path)) {
-    return { ...base, format: 'not-prefab', nodes: [], stageable: false, refusal: null };
+/** ドープシートの 1 行。**キーは時刻と印だけ**（中身は `key` で 1 つずつ）。 */
+export interface UnityCurve {
+  readonly id: string;
+  readonly kind: MergedCurve['kind'];
+  readonly path: string;
+  readonly attribute: string;
+  readonly mark: AnimMark;
+  readonly times: readonly (number | null)[];
+  /** 1 文字 1 キー（数十万キーでも複製が軽いように）。 */
+  readonly marks: string;
+}
+
+/** 小分けの 1 枚。並びの順に継ぎ足せば全体になる。 */
+export interface UnityPage {
+  readonly nodes: readonly MergedNode[];
+  readonly entries: readonly UnityConflictEntry[];
+  readonly curves: readonly UnityCurve[];
+}
+
+/** 選んだ 1 ノードの表と、ノード全体の座標（「コンポーネントをステージ」）。 */
+export interface UnityNodeDetail {
+  readonly rows: readonly UnityRow[];
+  readonly selection: readonly HunkPick[] | null;
+}
+
+export type UnityComposed =
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  /** 書き出せない。`message` は利用者に見せる文面。 */
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * 1 枚に載せる数。main はこの 1 枚を受け取って渡す間だけ止まる（受け入れ条件は 50ms 以内。決定 36）。
+ */
+const PAGE_ITEMS = 4000;
+const PAGE_KEYS = 40_000;
+
+export interface UnityParseInput {
+  readonly anim: boolean;
+  /** 未追跡。git の diff が無いので、新側から全行追加の diff を組む。 */
+  readonly untracked: boolean;
+  /** その版に無ければ null。 */
+  readonly old: Buffer | null;
+  readonly new: Buffer | null;
+  readonly maxDiffLines: number;
+  readonly resolveGuid: GuidResolver;
+}
+
+export interface UnityParseConflictInput {
+  readonly ours: Buffer | null;
+  readonly theirs: Buffer | null;
+  readonly worktree: ConflictWorktree;
+  readonly resolveGuid: GuidResolver;
+}
+
+const EMPTY_VIEW: UnityView = {
+  format: 'binary',
+  nodes: [],
+  stageable: false,
+  refusal: 'binary',
+  conflict: null,
+  anim: null,
+  oldFile: null,
+  newFile: null,
+  lineIndex: null,
+};
+
+/** 解析したファイル 1 つ。作業スレッドが 1 つだけ持つ。 */
+export class UnityDocument {
+  #view: UnityView;
+  readonly #maxDiffLines: number;
+  #pages: readonly (() => UnityPage)[] = [];
+
+  private constructor(view: UnityView, maxDiffLines = 0) {
+    this.#view = view;
+    this.#maxDiffLines = maxDiffLines;
   }
-  const anim = isAnimPath(path);
 
-  // 未マージは status の「変更」側にしか出ない（staged 側の一覧には載らない）
-  const entry = source.snapshot?.entries.find((e) => e.path === path);
-  if (!staged && entry?.kind === 'unmerged') {
-    // 未マージの .anim はこのモードでは解消しない（案内だけ。決定 32 の 2026-11-26 追記）。git は打たない
-    if (anim) return { ...base, format: 'anim', nodes: [], stageable: false, refusal: 'conflict' };
-    return buildConflictView(source, source.context(signal), path, worktreeRev, resolveGuid, signal);
+  get view(): UnityView {
+    return this.#view;
   }
 
-  const ctx = source.context(signal);
+  /** 全文を解析する。`needsDiff` が真なら、続けて `finish` に diff を渡す（真でなければ、もう出来上がっている）。 */
+  static parse(input: UnityParseInput): { readonly document: UnityDocument; readonly needsDiff: boolean } {
+    const oldText = textOf(input.old);
+    const newText = textOf(input.new);
+    // 片側が空（新規ファイル・削除）なのは正常。**両側とも中身があるのに
+    // Unity の YAML に見えない**ときだけ「展開できない」に倒す
+    if (oldText === null || newText === null || !looksUnity(oldText) || !looksUnity(newText)) {
+      return { document: new UnityDocument(EMPTY_VIEW), needsDiff: false };
+    }
 
-  // 未ステージ: 旧 = index の blob / 新 = 作業ツリー（git 0 プロセス）
-  // ステージ済み: 旧 = HEAD の blob / 新 = index の blob
-  const oldBlob = await readBlobText(ctx, staged ? 'HEAD' : 'index', path);
-  const newBlob = staged
-    ? await readBlobText(ctx, 'index', path)
-    : await source.activity(['read-worktree', path], () => readWorktreeText(ctx, path));
-
-  if (isBinary(oldBlob) || isBinary(newBlob)) {
-    return { ...base, format: 'binary', nodes: [], stageable: false, refusal: 'binary' };
+    const oldFile = parseUnityFile(oldText);
+    const newFile = parseUnityFile(newText);
+    // .anim はヒエラルキーを組まず、クリップを突き合わせる。Prefab / シーンはクリップを読まない
+    const shape = input.anim
+      ? { format: 'anim' as const, nodes: [], anim: mergeClips(clipSide(oldFile, oldText), clipSide(newFile, newText)) }
+      : {
+          format: 'yaml' as const,
+          nodes: mergeTrees(buildSideTree(oldFile, input.resolveGuid), buildSideTree(newFile, input.resolveGuid)),
+          anim: null,
+        };
+    const document = new UnityDocument({ ...EMPTY_VIEW, ...shape, refusal: 'no-diff', oldFile, newFile }, input.maxDiffLines);
+    if (input.untracked) {
+      document.#applyDiff(buildAddedFileDiff('', newText, { maxLines: input.maxDiffLines }));
+      return { document, needsDiff: false };
+    }
+    return { document, needsDiff: true };
   }
 
-  const oldText = oldBlob?.text ?? '';
-  const newText = newBlob?.text ?? '';
-  // 片側が空（新規ファイル・削除）なのは正常。**両側とも中身があるのに
-  // Unity の YAML に見えない**ときだけ「展開できない」に倒す
-  if (!looksUnity(oldText) || !looksUnity(newText)) {
-    return { ...base, format: 'binary', nodes: [], stageable: false, refusal: 'binary' };
+  /**
+   * 座標の出どころは apply が読み直すのと同じ diff（A-3）。
+   * 取れなくても**表示は出す**——読む機能は行の対応と関係が無い（A-5）。
+   */
+  finish(diffOutput: Buffer): void {
+    const diff = parseUnifiedDiff(diffOutput.toString('utf8'), { maxLines: this.#maxDiffLines })[0];
+    if (diff !== undefined) this.#applyDiff(diff);
   }
 
-  const oldFile = parseUnityFile(oldText);
-  const newFile = parseUnityFile(newText);
-  // .anim はヒエラルキーを組まず、クリップを突き合わせる。Prefab / シーンはクリップを読まない
-  const shape = anim
-    ? {
-        format: 'anim' as const,
-        nodes: [],
-        anim: mergeClips(clipSide(oldFile, oldText), clipSide(newFile, newText)),
-      }
-    : {
-        format: 'yaml' as const,
-        nodes: mergeTrees(buildSideTree(oldFile, resolveGuid), buildSideTree(newFile, resolveGuid)),
-        anim: null,
-      };
-
-  // 座標の出どころは apply が読み直すのと同じ diff（A-3）。
-  // 取れなくても**表示は出す**——読む機能は行の対応と関係が無い（A-5）
-  const diff = await source.getDiffForPatch(path, staged, signal);
-  if (diff === null) {
-    return { ...base, ...shape, stageable: false, refusal: 'no-diff', oldFile, newFile };
+  #applyDiff(diff: FileDiff): void {
+    const { oldFile, newFile } = this.#view;
+    if (oldFile === null || newFile === null) return;
+    const refusal = canBuildPatch(diff);
+    if (refusal !== null) {
+      this.#view = { ...this.#view, refusal };
+      return;
+    }
+    // 全文と diff の照合。ここが落ちると「押した行とは別の場所が index に入る」（A-2）
+    if (!verifyAlignment(oldFile, diff, 'old') || !verifyAlignment(newFile, diff, 'new')) {
+      this.#view = { ...this.#view, refusal: 'alignment' };
+      return;
+    }
+    this.#view = { ...this.#view, stageable: true, refusal: null, lineIndex: buildLineIndex(diff) };
   }
 
-  const refusal = canBuildPatch(diff);
-  if (refusal !== null) {
-    return { ...base, ...shape, stageable: false, refusal, oldFile, newFile };
+  /**
+   * 未マージのビュー。旧 = 自分側（`:2:`）、新 = 相手側（`:3:`）。
+   *
+   * 作業ツリーはマーカー入りで YAML として読めない。マーカーの有無と指紋（書き出しの直前の照合）のためだけに見る。
+   * `needsBase` が真なら、続けて `finishConflict` に共通祖先を渡す。
+   */
+  static parseConflict(input: UnityParseConflictInput): { readonly document: UnityDocument; readonly needsBase: boolean } {
+    const { ours, theirs, worktree } = input;
+    // マーカーの走査は git 層の 1 か所。ここは結果を見るだけ
+    const markers =
+      worktree.bytes !== null && !looksBinary(worktree.bytes) && hasConflictMarkers(scanConflictMarkers(worktree.bytes));
+    const conflict: UnityConflict = {
+      ours: ours === null ? 'absent' : 'present',
+      theirs: theirs === null ? 'absent' : 'present',
+      worktreeHasMarkers: markers,
+      worktree: worktreeState(worktree, markers, ours, theirs),
+      fingerprint: worktree.fingerprint,
+      plan: null,
+      baseFile: null,
+    };
+    const oldText = textOf(ours);
+    const newText = textOf(theirs);
+    if (oldText === null || newText === null || !looksUnity(oldText) || !looksUnity(newText)) {
+      return { document: new UnityDocument({ ...EMPTY_VIEW, conflict }), needsBase: false };
+    }
+
+    const oldFile = parseUnityFile(oldText);
+    const newFile = parseUnityFile(newText);
+    const nodes = mergeTrees(buildSideTree(oldFile, input.resolveGuid), buildSideTree(newFile, input.resolveGuid));
+    const view: UnityView = { ...EMPTY_VIEW, conflict, format: 'yaml', nodes, refusal: 'conflict', oldFile, newFile };
+    // GameObject 単位の解消は両側がそろっているときだけ（片側で削除された衝突は、ファイルを残すか消すかの話になる）
+    return { document: new UnityDocument(view), needsBase: ours !== null && theirs !== null };
   }
 
-  // 全文と diff の照合。ここが落ちると「押した行とは別の場所が index に入る」（A-2）
-  if (!verifyAlignment(oldFile, diff, 'old') || !verifyAlignment(newFile, diff, 'new')) {
-    return { ...base, ...shape, stageable: false, refusal: 'alignment', oldFile, newFile };
+  finishConflict(base: Buffer | null): void {
+    const { conflict, oldFile, newFile } = this.#view;
+    if (conflict === null || oldFile === null || newFile === null) return;
+    const baseText = base === null ? null : textOf(base);
+    // 祖先が読めない（バイナリ・YAML でない）なら、祖先は無いものとして全部を衝突に倒す（取り違えるより安全）
+    const baseFile = baseText !== null && isUnityYaml(baseText) ? parseUnityFile(baseText) : null;
+    const plan = planConflict(baseFile, oldFile, newFile);
+    this.#view = { ...this.#view, conflict: { ...conflict, plan, baseFile } };
   }
 
+  /** 概要。ここで小分けの切り方も決める。 */
+  head(): UnityHead {
+    const view = this.#view;
+    this.#pages = pagesOf(view);
+    const conflict = view.conflict;
+    return {
+      format: view.format,
+      stageable: view.stageable,
+      refusal: view.refusal,
+      changedNodeCount: view.nodes.reduce((n, node) => (node.mark === 'same' ? n : n + 1), 0),
+      pages: this.#pages.length,
+      conflict:
+        conflict === null
+          ? null
+          : {
+              ours: conflict.ours,
+              theirs: conflict.theirs,
+              worktreeHasMarkers: conflict.worktreeHasMarkers,
+              worktree: conflict.worktree,
+              fingerprint: conflict.fingerprint,
+              resolvable: conflict.plan !== null,
+              units: conflict.plan?.conflictUnits ?? [],
+            },
+      anim: view.anim === null ? null : { summary: view.anim.summary },
+    };
+  }
+
+  page(index: number): UnityPage {
+    return this.#pages[index]?.() ?? EMPTY_PAGE;
+  }
+
+  node(nodeId: string): UnityNodeDetail | null {
+    const rows = rowsFor(this.#view, nodeId);
+    return rows.length === 0 ? null : { rows, selection: selectionForNode(this.#view, nodeId) };
+  }
+
+  key(curveId: string, keyIndex: number): UnityAnimKeyDetail | null {
+    return animKeyFor(this.#view, curveId, keyIndex);
+  }
+
+  /** 選んだ側で、書き出す中身を組み立てる。選び残し・参照の欠けがあれば断る。 */
+  compose(choices: ReadonlyMap<string, ConflictSide>): UnityComposed {
+    const { conflict, oldFile, newFile } = this.#view;
+    const plan = conflict?.plan ?? null;
+    if (plan === null || oldFile === null || newFile === null) {
+      return { ok: false, message: 'このファイルは GameObject 単位では解消できません。' };
+    }
+    const result = composeResolution(oldFile, newFile, plan, choices);
+    if (!result.ok) return { ok: false, message: problemMessage(this.#view, result.problems) };
+    // Unity の YAML は UTF-8。組み立ては段の全文（#48 で UTF-8 として読んだもの）から写すので、同じ符号で戻す
+    return { ok: true, bytes: Buffer.from(result.text, 'utf8') };
+  }
+}
+
+const EMPTY_PAGE: UnityPage = { nodes: [], entries: [], curves: [] };
+
+function pagesOf(view: UnityView): (() => UnityPage)[] {
+  const out: (() => UnityPage)[] = [];
+  for (let i = 0; i < view.nodes.length; i += PAGE_ITEMS) {
+    out.push(() => ({ ...EMPTY_PAGE, nodes: view.nodes.slice(i, i + PAGE_ITEMS) }));
+  }
+
+  // 違うノードだけ。どの単位に属し、自動でどちらに決まったか
+  const plan = view.conflict?.plan ?? null;
+  const entries: UnityConflictEntry[] = [];
+  if (plan !== null) {
+    for (const [anchor, resolution] of plan.docs) {
+      entries.push({ id: anchor, unit: plan.unitOf.get(anchor) ?? anchor, auto: resolution === 'conflict' ? null : resolution });
+    }
+  }
+  for (let i = 0; i < entries.length; i += PAGE_ITEMS) {
+    out.push(() => ({ ...EMPTY_PAGE, entries: entries.slice(i, i + PAGE_ITEMS) }));
+  }
+
+  // カーブは本数ではなくキーの数で切る（1 本に数千キーあることも、数百本に数個ずつのこともある）
+  const curves = view.anim?.curves ?? [];
+  let start = 0;
+  let keys = 0;
+  curves.forEach((curve, i) => {
+    keys += curve.keys.length;
+    if (keys < PAGE_KEYS && i - start < PAGE_ITEMS && i !== curves.length - 1) return;
+    const from = start;
+    out.push(() => ({ ...EMPTY_PAGE, curves: curves.slice(from, i + 1).map(toCurve) }));
+    start = i + 1;
+    keys = 0;
+  });
+  return out;
+}
+
+const MARK_CHAR: Readonly<Record<AnimMark, string>> = { same: 's', changed: 'c', added: 'a', removed: 'r' };
+
+function toCurve(curve: MergedCurve): UnityCurve {
   return {
-    ...base,
-    ...shape,
-    stageable: true,
-    refusal: null,
-    oldFile,
-    newFile,
-    lineIndex: buildLineIndex(diff),
+    id: curve.id,
+    kind: curve.kind,
+    path: curve.path,
+    attribute: curve.attribute,
+    mark: curve.mark,
+    times: curve.keys.map((k) => (Number.isFinite(k.time) ? k.time : null)),
+    marks: curve.keys.map((k) => MARK_CHAR[k.mark]).join(''),
   };
+}
+
+/** 書き出せない理由を、GameObject の名前で言う。 */
+function problemMessage(view: UnityView, problems: readonly ComposeProblem[]): string {
+  const nameOf = (id: string): string => view.nodes.find((n) => n.id === id)?.name ?? id;
+  const unchosen = problems.filter((p) => p.kind === 'unchosen');
+  if (unchosen.length > 0) {
+    return `自分側・相手側のどちらもまだ採用していない GameObject が ${String(unchosen.length)} 件あります。`;
+  }
+  const names = [...new Set(problems.map((p) => nameOf(p.unit)))].slice(0, 5).map((n) => `「${n}」`);
+  return (
+    `${names.join('')}が参照している親・持ち主・コンポーネントが、適用結果から無くなります。` +
+    '親子関係にある GameObject は同じ側を採用してください。'
+  );
 }
 
 /** 片側のクリップ。中身が空（その版に無い）なら null。AnimationClip が見つからなければ空のクリップとして扱う。 */
@@ -342,105 +560,26 @@ export function selectionForNode(view: UnityView, nodeId: string): readonly Hunk
   return selectionForRows(view.lineIndex, buildRows(view.oldFile, oldDoc, view.newFile, newDoc));
 }
 
-/**
- * 未マージのビュー。旧 = 自分側（`:2:`）、新 = 相手側（`:3:`）。
- *
- * - stage 0 が無いので `:<path>` は読めない（読むと「無い」に倒れ、全ノードが追加に見える）
- * - 作業ツリーはマーカー入りで YAML として読めない。マーカーの有無と指紋（書き出しの直前の照合）のためだけに読む
- * - `git diff` は結合 diff（`diff --cc`）で座標が取れないので打たない（ステージ不可）
- */
-async function buildConflictView(
-  source: UnityViewSource,
-  ctx: GitContext,
-  path: string,
-  worktreeRev: number,
-  resolveGuid: GuidResolver | undefined,
-  signal: AbortSignal | undefined,
-): Promise<UnityView> {
-  const oursBlob = await readBlobText(ctx, 'ours', path);
-  const theirsBlob = await readBlobText(ctx, 'theirs', path);
-  // 作業ツリーは共通の読み方で（指紋は書き出しの直前の照合と同じ作り方になる）
-  const worktree = await readConflictWorktree(source, path, 'read-worktree', { signal });
-
-  // マーカーの走査は git 層の 1 か所。ここは結果を見るだけ
-  const markers = worktree.bytes !== null && !looksBinary(worktree.bytes) && hasConflictMarkers(scanConflictMarkers(worktree.bytes));
-  const shape = {
-    ours: oursBlob === null ? 'absent' : 'present',
-    theirs: theirsBlob === null ? 'absent' : 'present',
-    worktreeHasMarkers: markers,
-    worktree: worktreeState(worktree, markers, oursBlob, theirsBlob),
-    fingerprint: worktree.fingerprint,
-  } as const;
-  const unresolved: UnityConflict = { ...shape, plan: null, baseFile: null };
-  const base = { path, staged: false, worktreeRev, lineIndex: null, stageable: false, anim: null } as const;
-
-  if (isBinary(oursBlob) || isBinary(theirsBlob)) {
-    return { ...base, conflict: unresolved, format: 'binary', nodes: [], refusal: 'binary', oldFile: null, newFile: null };
-  }
-  const oldText = oursBlob?.text ?? '';
-  const newText = theirsBlob?.text ?? '';
-  if (!looksUnity(oldText) || !looksUnity(newText)) {
-    return { ...base, conflict: unresolved, format: 'binary', nodes: [], refusal: 'binary', oldFile: null, newFile: null };
-  }
-
-  const oldFile = parseUnityFile(oldText);
-  const newFile = parseUnityFile(newText);
-  const nodes = mergeTrees(buildSideTree(oldFile, resolveGuid), buildSideTree(newFile, resolveGuid));
-
-  // GameObject 単位の解消は両側がそろっているときだけ（片側で削除された衝突は、ファイルを残すか消すかの話になる）
-  if (oursBlob === null || theirsBlob === null) {
-    return { ...base, conflict: unresolved, format: 'yaml', nodes, refusal: 'conflict', oldFile, newFile };
-  }
-  const baseBlob = await readBlobText(ctx, 'base', path);
-  const baseText = baseBlob?.text ?? null;
-  // 祖先が読めない（バイナリ・YAML でない）なら、祖先は無いものとして全部を衝突に倒す（取り違えるより安全）
-  const baseFile = baseText !== null && isUnityYaml(baseText) ? parseUnityFile(baseText) : null;
-  const plan = planConflict(baseFile, oldFile, newFile);
-  return {
-    ...base,
-    conflict: { ...shape, plan, baseFile },
-    format: 'yaml',
-    nodes,
-    refusal: 'conflict',
-    oldFile,
-    newFile,
-  };
-}
-
-/**
- * 未マージビューの合言葉。renderer はこれを書き出しの要求に添え、main は今のキャッシュと照合する。
- * 作業ツリーの世代と指紋の組なので、どちらが動いても別物になる。
- */
-export function unityConflictToken(view: UnityView): string {
-  // 段は読み直して照合しない（段が動けば status を取り直すので、作業ツリーの世代が進む）。conflict/identity.ts
-  return conflictToken(String(view.worktreeRev), { worktree: view.conflict?.fingerprint ?? '-', stages: null });
-}
-
-/** 上書きの確認の材料（段の方式。conflict/overwrite.ts）。未マージでなければ null。 */
-export function unityOverwriteCheck(view: UnityView): OverwriteCheck | null {
-  const conflict = view.conflict;
-  if (conflict === null) return null;
-  return { path: view.path, worktree: conflict.worktree, fingerprint: conflict.fingerprint };
-}
-
 function worktreeState(
   worktree: ConflictWorktree,
   markers: boolean,
-  ours: BlobText | null,
-  theirs: BlobText | null,
+  ours: Buffer | null,
+  theirs: Buffer | null,
 ): WorktreeMatch {
   if (worktree.state === 'absent') return 'absent';
   if (worktree.bytes === null) return 'unknown';
   if (markers) return 'markers';
-  // 段は #48 で文字列として読んでいるので、同じ読み方で比べる（バイナリは文字列にしない）
-  const text = looksBinary(worktree.bytes) ? null : worktree.bytes.toString('utf8');
-  if (text !== null && text === ours?.text) return 'ours';
-  if (text !== null && text === theirs?.text) return 'theirs';
+  // バイナリは「どれとも違う」に倒す（中身を見ていないので、同じと言い切らない）
+  if (looksBinary(worktree.bytes)) return 'neither';
+  if (ours?.equals(worktree.bytes) === true) return 'ours';
+  if (theirs?.equals(worktree.bytes) === true) return 'theirs';
   return 'neither';
 }
 
-function isBinary(blob: BlobText | null): boolean {
-  return blob !== null && blob.text === null;
+/** 全文。その版に無ければ空（旧側・新側が空として扱う）、バイナリ（先頭に NUL）なら null。 */
+function textOf(bytes: Buffer | null): string | null {
+  if (bytes === null) return '';
+  return looksBinary(bytes) ? null : bytes.toString('utf8');
 }
 
 /** 中身が空なら「その版に無い」なので許す。あるなら Unity の YAML でなければならない。 */

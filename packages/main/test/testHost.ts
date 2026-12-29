@@ -3,6 +3,7 @@ import {
   AppSettingsStore,
   CommandLog,
   SessionManager,
+  localDocuments,
   type AppSettings,
   type GitVersionCheck,
   type Layout,
@@ -102,6 +103,7 @@ export function createTestHost(workDir: string, options: TestHostOptions = {}): 
           tempDir: join(workDir, '.ft-tmp'),
           commandLog,
           settings: () => store.current,
+          openDocument: localDocuments,
           // アプリ本体（index.ts）と同じ配線。通知は state.events に溜まる
           onSessionChange: (sessionId, change) => notifySessionChange(sessionId, change),
         });

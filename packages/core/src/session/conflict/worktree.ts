@@ -7,8 +7,8 @@
  * `unknown`（確かめられない。上書きの確認では「手で編集したかもしれない」側に倒す）。
  */
 
-import { WorktreeFileLockedError, readWorktreeFile, type GitContext } from '@feathertree/git';
-import { contentHash } from '../contentHash.js';
+import { WorktreeFileLockedError, readWorktreeFile, type WorktreeReadContext } from '@feathertree/git';
+import { contentHashYielding } from '../contentHash.js';
 
 export interface ConflictWorktree {
   readonly state: 'ok' | 'absent' | 'too-large' | 'locked';
@@ -22,7 +22,7 @@ export interface ConflictWorktree {
 }
 
 export interface ConflictReadSource {
-  context(signal?: AbortSignal): GitContext;
+  context(signal?: AbortSignal): WorktreeReadContext;
   /** git ではない作業（作業ツリーの直接読み書き）を実行ログに載せる包み。 */
   activity<T>(args: readonly string[], run: () => Promise<T>): Promise<T>;
 }
@@ -54,7 +54,7 @@ export async function readConflictWorktree(
       if (read.kind === 'too-large') {
         return { state: 'too-large', bytes: null, size: read.bytes, fingerprint: FINGERPRINT_UNKNOWN, detail: null };
       }
-      return { state: 'ok', bytes: read.bytes, size: read.bytes.length, fingerprint: contentHash(read.bytes), detail: null };
+      return { state: 'ok', bytes: read.bytes, size: read.bytes.length, fingerprint: await contentHashYielding(read.bytes), detail: null };
     } catch (err) {
       if (err instanceof WorktreeFileLockedError) {
         return { state: 'locked', bytes: null, size: 0, fingerprint: FINGERPRINT_UNKNOWN, detail: err.message };

@@ -3,7 +3,7 @@ import { gitCommand } from '../execution/descriptor.js';
 import { GitCancelledError } from '../execution/errors.js';
 import { classifyGitFailure } from '../execution/failure.js';
 import { runGitStream } from '../execution/spawnGit.js';
-import { readWorktreeFile, writeWorktreeFile } from '../execution/worktreeFile.js';
+import { readWorktreeFile, writeWorktreeFile, type WorktreeReadContext } from '../execution/worktreeFile.js';
 import { looksBinary } from '../parsing/diff.js';
 import type { GitContext } from './context.js';
 
@@ -130,6 +130,23 @@ export async function readBlobText(
 }
 
 /**
+ * 対応表 #48 を、**溜めずに**届いた分から渡す（決定 36。Unity の全文を作業スレッドへ流す）。
+ * その版に無ければ false（`push` は 1 度も呼ばれない）。
+ */
+export async function streamBlob(
+  ctx: GitContext,
+  revision: BlobRevision,
+  path: string,
+  push: (chunk: Uint8Array) => Promise<void>,
+): Promise<boolean> {
+  const cmd = SHOW_BLOB.invoke(ctx, [revision, path]);
+  const { exit } = await runGitStream(cmd, { push, finish: () => undefined }, ctx.signal);
+  if (exit.code === 0) return true;
+  if (isMissingBlob(exit.stderr)) return false;
+  throw commandError(cmd, exit);
+}
+
+/**
  * #49 の「その版にそのパスが無い」か。HEAD 版と index の段で見る文面が違う（execution/failure.ts）。
  * どちらも、smudge の失敗の定型文は「無い」にしない（LFS の実体が取れないのを新規ファイルと取り違えない）。
  */
@@ -199,12 +216,38 @@ export async function readBlobFiltered(
   path: string,
   options: BlobBytesOptions,
 ): Promise<BlobBytes | null> {
+  const chunks: Uint8Array[] = [];
+  const read = await streamBlobFiltered(ctx, revision, path, options, (chunk) => {
+    chunks.push(chunk);
+    return Promise.resolve();
+  });
+  if (read.kind === 'absent') return null;
+  return read.kind === 'ok' ? { kind: 'ok', bytes: Buffer.concat(chunks) } : read;
+}
+
+/** `streamBlobFiltered` の結果。`absent` はその版にそのパスが無い。 */
+export type BlobStreamed =
+  | { readonly kind: 'ok' }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'too-large'; readonly bytes: number };
+
+/**
+ * 対応表 #49 を、**溜めずに**届いた分から渡す（決定 36。Excel のブックを作業スレッドへ流す）。
+ * `push` が済むまで次を読まない。上限を超えたら、そこでプロセスを落として `too-large`
+ * （それまでに渡した分は使わないこと）。
+ */
+export async function streamBlobFiltered(
+  ctx: GitContext,
+  revision: FilteredRevision,
+  path: string,
+  options: BlobBytesOptions,
+  push: (chunk: Uint8Array) => Promise<void>,
+): Promise<BlobStreamed> {
   if (ctx.signal?.aborted === true) throw new GitCancelledError();
   const inner = new AbortController();
   const relay = (): void => inner.abort();
   ctx.signal?.addEventListener('abort', relay, { once: true });
 
-  const chunks: Buffer[] = [];
   let total = 0;
   let overflow = false;
   const cmd = CAT_FILE.invoke(ctx, [revision, path]);
@@ -213,15 +256,14 @@ export async function readBlobFiltered(
       cmd,
       {
         push: (chunk: Buffer) => {
-          if (overflow) return;
+          if (overflow) return undefined;
           total += chunk.length;
           if (total > options.maxBytes) {
             overflow = true;
-            chunks.length = 0;
             inner.abort();
-            return;
+            return undefined;
           }
-          chunks.push(chunk);
+          return push(chunk);
         },
         finish: () => undefined,
       },
@@ -229,10 +271,10 @@ export async function readBlobFiltered(
     );
     if (overflow) return { kind: 'too-large', bytes: total };
     if (exit.code !== 0) {
-      if (isMissingIn(revision, exit.stderr)) return null;
+      if (isMissingIn(revision, exit.stderr)) return { kind: 'absent' };
       throw commandError(cmd, exit);
     }
-    return { kind: 'ok', bytes: Buffer.concat(chunks) };
+    return { kind: 'ok' };
   } catch (err) {
     // 上限で自分から止めたときの中断は「大きすぎる」。利用者の中止はそのまま投げる
     if (overflow && !userAborted(ctx)) return { kind: 'too-large', bytes: total };
@@ -240,6 +282,48 @@ export async function readBlobFiltered(
   } finally {
     ctx.signal?.removeEventListener('abort', relay);
   }
+}
+
+const CAT_INDEX_FILE = gitCommand({
+  rows: [
+    {
+      id: 53,
+      title: '画像・音声のステージ済みの中身（smudge 済み。決定 37）',
+      command: '`cat-file --filters :<path>`',
+    },
+  ],
+  kind: 'read',
+  activity: 'view',
+  // LFS の大きな実体のダウンロードを途中で切らない。止めるのは選択の変更（signal）
+  timeout: 'none',
+  args: (path: string) => ['cat-file', '--filters', revisionSpec('index') + path],
+  label: (path: string) => ['cat-file', revisionSpec('index') + path],
+  benign: (exit) => isMissingInIndex(exit.stderr),
+});
+
+/** #53 の「index にそのパスが無い」か（ステージ済みの削除など）。 */
+function isMissingInIndex(stderr: string): boolean {
+  const reasons = classifyGitFailure(stderr);
+  return !reasons.includes('filter-failed') && reasons.includes('stage-path-missing');
+}
+
+/**
+ * 対応表 #53: index の中身（smudge 済み）を、**溜めずに**届いた分から渡す（決定 36・37）。
+ * `push` が済むまで次を読まないので、大きなファイルでもメモリに積み上がらない。
+ *
+ * index にそのパスが無ければ false（`push` は 1 度も呼ばれない）。
+ */
+export async function streamIndexBlobFiltered(
+  ctx: GitContext,
+  path: string,
+  push: (chunk: Uint8Array) => Promise<void>,
+): Promise<boolean> {
+  if (ctx.signal?.aborted === true) throw new GitCancelledError();
+  const cmd = CAT_INDEX_FILE.invoke(ctx, [path]);
+  const { exit } = await runGitStream(cmd, { push, finish: () => undefined }, ctx.signal);
+  if (exit.code === 0) return true;
+  if (isMissingInIndex(exit.stderr)) return false;
+  throw commandError(cmd, exit);
 }
 
 /**
@@ -250,7 +334,7 @@ export async function readBlobFiltered(
  * Excel が読み取りも許さない形で開いている（EBUSY / EPERM）ときは `WorktreeFileLockedError`。
  */
 export async function readWorktreeBytes(
-  ctx: GitContext,
+  ctx: WorktreeReadContext,
   path: string,
   options: BlobBytesOptions,
 ): Promise<BlobBytes | null> {
@@ -281,7 +365,7 @@ export async function writeWorktreeBytes(ctx: GitContext, path: string, bytes: U
  * 作業ツリーに無い（削除された）なら null。旧側だけで見せられるので失敗にはしない。
  * フォルダだった（EISDIR）ときは読みの失敗をそのまま投げる。
  */
-export async function readWorktreeText(ctx: GitContext, path: string): Promise<BlobText | null> {
+export async function readWorktreeText(ctx: WorktreeReadContext, path: string): Promise<BlobText | null> {
   const read = await readWorktreeFile(ctx, path);
   if (read.kind === 'missing') return null;
   if (read.kind === 'not-a-file') throw read.cause;
