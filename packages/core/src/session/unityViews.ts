@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { isAnimPath, isUnityPath } from '@feathertree/domain';
 import type { ConflictSide } from '@feathertree/unity';
 import {
   streamBlob,
@@ -18,11 +19,10 @@ import type { DocumentClient } from '../document/client.js';
 import { DocumentHandle, DocumentHolder } from '../document/holder.js';
 import type { SlotName } from '../document/methods.js';
 import type { OpenDocumentPort } from '../document/protocol.js';
+import { commitSides, type CommitFileSource } from './commitFile.js';
 import { conflictToken } from './conflict/identity.js';
 import type { OverwriteCheck } from './conflict/overwrite.js';
 import {
-  isAnimPath,
-  isUnityPath,
   type UnityAnimKeyDetail,
   type UnityComposed,
   type UnityHead,
@@ -65,7 +65,7 @@ export class UnityHandle extends DocumentHandle {
   readonly staged: boolean;
   readonly head: UnityHead;
 
-  constructor(path: string, staged: boolean, worktreeRev: number, head: UnityHead, client: DocumentClient | null) {
+  constructor(path: string, staged: boolean, worktreeRev: number | null, head: UnityHead, client: DocumentClient | null) {
     super(worktreeRev, client);
     this.path = path;
     this.staged = staged;
@@ -109,6 +109,12 @@ export class UnityViews {
     return this.#holder.open(key, (own) => this.#build(path, staged, names, own), signal);
   }
 
+  /** コミットの中のファイルを、親と比べる（決定 38）。中身は変わらないので、鍵に作業ツリーの世代を入れない。 */
+  openCommit(path: string, commit: CommitFileSource, names: UnityNames, signal?: AbortSignal): Promise<UnityHandle> {
+    const key = JSON.stringify(['commit', commit.oid, commit.origPath, path, names.version]);
+    return this.#holder.open(key, (own) => this.#buildCommit(path, commit, names, own), signal);
+  }
+
   /** 番号から引く。手放していれば null。 */
   byId(id: string): UnityHandle | null {
     const handle = this.#holder.current;
@@ -118,7 +124,7 @@ export class UnityViews {
   /** トークンが今の未マージのビューを指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */
   byToken(path: string, token: string): UnityHandle | null {
     const handle = this.#holder.current;
-    if (handle === null || handle.path !== path || handle.worktreeRev !== this.#source.worktreeRev) return null;
+    if (handle === null || handle.path !== path || !handle.isCurrent(this.#source.worktreeRev)) return null;
     return unityConflictToken(handle) === token ? handle : null;
   }
 
@@ -156,6 +162,24 @@ export class UnityViews {
       return handle(head, empty ? null : client);
     });
   }
+
+  async #buildCommit(
+    path: string,
+    commit: CommitFileSource,
+    names: UnityNames,
+    signal: AbortSignal,
+  ): Promise<UnityHandle> {
+    if (!isUnityPath(path)) return new UnityHandle(path, false, null, plainHead('not-prefab', null), null);
+    return this.#holder.withClient(signal, async (client) => {
+      const head = await readCommit(new SideReader(this.#source, client, path, signal), commit, {
+        anim: isAnimPath(path),
+        names: names.names,
+      });
+      const empty = head.format === 'binary';
+      if (empty) void client.close();
+      return new UnityHandle(path, false, null, head, empty ? null : client);
+    });
+  }
 }
 
 /** 1 ファイルぶんの材料を、作業スレッドへ運ぶ。 */
@@ -172,14 +196,18 @@ class SideReader {
     this.#ctx = source.context(signal);
   }
 
+  get path(): string {
+    return this.#path;
+  }
+
   get maxDiffLines(): number {
     return this.#source.patchDiffOptions.maxLines;
   }
 
   /** 対応表 #48。 */
-  async blob(slot: SlotName, revision: BlobRevision): Promise<void> {
+  async blob(slot: SlotName, revision: BlobRevision, path = this.#path): Promise<void> {
     await this.client.feed(
-      (push) => streamBlob(this.#ctx, revision, this.#path, push),
+      (push) => streamBlob(this.#ctx, revision, path, push),
       (stream) => this.client.call('bytes.receive', { slot, stream }),
     );
   }
@@ -224,6 +252,22 @@ async function readNormal(
   else await reader.worktree();
   const { needsDiff } = await reader.client.call('unity.parse', { ...options, maxDiffLines: reader.maxDiffLines });
   if (needsDiff) await reader.diff(staged);
+  return reader.client.call('unity.finish', null);
+}
+
+/**
+ * コミット: 旧 = 親の blob / 新 = そのコミットの blob（決定 38）。
+ * 読み取り専用なので、ステージの座標を引く diff は打たない（ビューはステージ不可のまま仕上がる）。
+ */
+async function readCommit(
+  reader: SideReader,
+  commit: CommitFileSource,
+  options: { readonly anim: boolean; readonly names: ReadonlyMap<string, string> },
+): Promise<UnityHead> {
+  const sides = commitSides(commit, reader.path);
+  await reader.blob('old', sides.old.revision, sides.old.path);
+  await reader.blob('new', sides.new.revision, sides.new.path);
+  await reader.client.call('unity.parse', { ...options, untracked: false, maxDiffLines: reader.maxDiffLines });
   return reader.client.call('unity.finish', null);
 }
 

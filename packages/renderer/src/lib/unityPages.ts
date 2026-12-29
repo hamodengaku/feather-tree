@@ -16,7 +16,12 @@ import type {
  */
 export async function loadUnityView(
   api: Bridge,
-  input: { readonly session: string; readonly path: string; readonly staged: boolean },
+  input: {
+    readonly session: string;
+    readonly path: string;
+    readonly staged: boolean;
+    readonly commit?: { readonly oid: string; readonly origPath: string | null };
+  },
   signal: AbortSignal,
 ): Promise<Result<UnityViewDto>> {
   const head = await api.unity.getView(input);

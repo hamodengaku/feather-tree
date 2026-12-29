@@ -759,6 +759,9 @@ export class AppShell implements ShellPort {
     return this.layout?.viewMode ?? 'diff';
   }
 
+  /** コミットの「変更」タブで、プレーン表示を選んでいるか（決定 38）。設定には書かない。 */
+  readonly commitPlain = $state({ unity: false, excel: false });
+
   get mode(): ModeDefinition {
     return modeOf(this.viewMode);
   }

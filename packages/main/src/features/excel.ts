@@ -51,9 +51,13 @@ export function excelHandlers(host: Host): Handlers<'excel'> {
   return {
     listFiles: ({ session }) => toExcelFileListDto(host.session(session).listExcelFiles()),
 
-    getView: async ({ session, path }, ctx) => {
+    getView: async ({ session, path, commit }, ctx) => {
       const target = host.session(session);
       host.inRoot(target, path);
+      if (commit !== undefined) {
+        if (commit.origPath !== null) host.inRoot(target, commit.origPath);
+        return toExcelViewDto(await target.getExcelCommitComparison(path, commit, ctx.signal));
+      }
       return toExcelViewDto(await target.getExcelComparison(path, ctx.signal));
     },
 

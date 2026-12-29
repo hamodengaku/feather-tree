@@ -16,6 +16,29 @@ import type { RepoPort } from './ports.js';
 interface ViewKey {
   readonly path: string;
   readonly staged: boolean;
+  /** あれば作業ツリーではなく、そのコミットと親を比べる（決定 38。`staged` は見ない）。 */
+  readonly commit?: { readonly oid: string; readonly origPath: string | null };
+}
+
+/** どのファイルを見せるか。作業ツリーの選択か、コミットの中の選択（決定 38）。 */
+export interface UnitySource {
+  readonly file: () => ViewKey | null;
+  /** 中身の世代。進んだら取り直す。 */
+  readonly stamp: () => string;
+  /** いまこの画面が出ているか。 */
+  readonly visible: () => boolean;
+}
+
+/** 作業ツリーの一覧で選んでいるファイル。一覧はステージ済み／変更の 2 つなので combined は来ない。 */
+function worktreeSource(repo: RepoPort): UnitySource {
+  return {
+    file: () => {
+      const file = repo.tree.selected;
+      return file === null ? null : { path: file.path, staged: file.side === 'staged' };
+    },
+    stamp: () => String(repo.revs.worktree),
+    visible: () => repo.shell.viewMode === 'unity',
+  };
 }
 
 interface NodeKey extends ViewKey {
@@ -44,6 +67,7 @@ export const ANIM_ZOOM_DEFAULT = 240;
  */
 export class UnityStore {
   readonly #repo: RepoPort;
+  readonly #source: UnitySource;
   /** ヒエラルキー全体。鍵はファイルとステージ側、世代は作業ツリーの世代と索引の版。 */
   readonly #view: Resource<ViewKey, UnityViewDto>;
   /** 選択中のノードの表。 */
@@ -94,29 +118,32 @@ export class UnityStore {
   keyColumnWidth = $state(180);
   oldColumnWidth = $state(220);
 
-  constructor(repo: RepoPort) {
+  constructor(repo: RepoPort, source: UnitySource = worktreeSource(repo)) {
     this.#repo = repo;
+    this.#source = source;
     const { api } = repo.shell;
     this.#view = new Resource({
-      fetch: ({ path, staged }, signal) => loadUnityView(api, { session: repo.sessionId, path, staged }, signal),
+      fetch: (key, signal) => loadUnityView(api, { session: repo.sessionId, ...key }, signal),
     });
     this.#node = new Resource({
-      fetch: ({ path, staged, nodeId }) => api.unity.getNode({ session: repo.sessionId, path, staged, nodeId }),
+      fetch: (key) => api.unity.getNode({ session: repo.sessionId, ...key }),
     });
     this.#key = new Resource({
-      fetch: ({ path, staged, curveId, key }) =>
-        api.unity.getKey({ session: repo.sessionId, path, staged, curveId, key }),
+      fetch: (key) => api.unity.getKey({ session: repo.sessionId, ...key }),
     });
   }
 
-  /** 選んでいるファイルの、Unity モードでの鍵。一覧はステージ済み／変更の 2 つなので combined は来ない。 */
   get #viewKey(): ViewKey | null {
-    const file = this.#repo.tree.selected;
-    return file === null ? null : { path: file.path, staged: file.side === 'staged' };
+    return this.#source.file();
+  }
+
+  /** 見せるファイルを選んでいるか。 */
+  get hasFile(): boolean {
+    return this.#viewKey !== null;
   }
 
   get #stamp(): string {
-    return String(this.#repo.revs.worktree) + ':' + String(this.#indexVersion);
+    return this.#source.stamp() + ':' + String(this.#indexVersion);
   }
 
   /** 出しているヒエラルキー（選択中のファイルのものであるときだけ）。 */
@@ -129,9 +156,9 @@ export class UnityStore {
   }
 
   get #nodeKey(): NodeKey | null {
-    const view = this.view;
+    const file = this.view === null ? null : this.#viewKey;
     const nodeId = this.selectedNode;
-    return view === null || nodeId === null ? null : { path: view.path, staged: view.staged, nodeId };
+    return file === null || nodeId === null ? null : { ...file, nodeId };
   }
 
   /** 選択中のノードの表。 */
@@ -144,11 +171,9 @@ export class UnityStore {
   }
 
   get #keyKey(): KeyKey | null {
-    const view = this.view;
+    const file = (this.view?.anim ?? null) === null ? null : this.#viewKey;
     const ref = this.selectedKey;
-    return view === null || view.anim === null || ref === null
-      ? null
-      : { path: view.path, staged: view.staged, curveId: ref.curveId, key: ref.key };
+    return file === null || ref === null ? null : { ...file, curveId: ref.curveId, key: ref.key };
   }
 
   /** `.anim` の選択中のキーの表。 */
@@ -334,7 +359,7 @@ export class UnityStore {
       }
       this.scriptsResolved = result.value.resolved;
       this.#indexVersion += 1;
-      if (this.#repo.active && this.#repo.shell.viewMode === 'unity') await this.sync();
+      if (this.#repo.active && this.#source.visible()) await this.sync();
     } finally {
       this.scriptsIndexing = false;
     }

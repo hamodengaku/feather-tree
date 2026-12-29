@@ -4,7 +4,7 @@
    *
    * タブ 2 枚:
    *   コミット情報 — メタ情報（ハッシュ・作者・コミッター・日時・親）と本文、変更ファイル名の一覧
-   *   変更       — 左に変更ファイルのリスト、右にその diff（#36）
+   *   変更       — 左に変更ファイルのリスト、右にその diff（#36）。Unity / Excel のファイルは専用の画面でも見られる（決定 38）
    *
    * どちらのタブも、開いただけでは git を増やさない。
    * ファイル一覧（#21）はコミットを選んだ時点で 1 回取ってあり、diff は行を選んだときだけ取る。
@@ -15,10 +15,16 @@
   import { changeLabel, changeStatusClass } from '../lib/changeFile.js';
   import FileContextMenu from '../components/FileContextMenu.svelte';
   import ChangeSetPane from '../components/ChangeSetPane.svelte';
+  import ViewerSwitch from '../components/ViewerSwitch.svelte';
+  import ExcelPane from './ExcelPane.svelte';
+  import UnityPane from './UnityPane.svelte';
 
   const repo = $derived(shell.repo);
   /** 選んだコミットの変更ファイルと diff（state/changeSet.svelte.ts。stash の詳細と同じ形）。 */
   const detail = $derived(repo.log.detail);
+
+  /** 選んだファイルの見せ方（state/commitViewer.svelte.ts）。 */
+  const viewer = $derived(repo.log.viewer);
 
   const commit = $derived(repo.log.commits.find((c) => c.oid === repo.log.selectedCommit) ?? null);
   const isMerge = $derived((commit?.parents.length ?? 0) > 1);
@@ -44,6 +50,24 @@
     contextMenu = { x: event.clientX, y: event.clientY, path };
   }
 </script>
+
+{#snippet viewerSwitch()}
+  {#if viewer.kind !== null}
+    <ViewerSwitch
+      kind={viewer.kind}
+      plain={viewer.mode === 'plain'}
+      onchange={(plain) => void repo.log.setPlain(plain)}
+    />
+  {/if}
+{/snippet}
+
+{#snippet viewerPane()}
+  {#if viewer.mode === 'unity'}
+    <UnityPane unity={viewer.unity} />
+  {:else}
+    <ExcelPane ex={viewer.excel} />
+  {/if}
+{/snippet}
 
 <div class="pane commit-detail-pane">
   <div class="tabs" role="tablist">
@@ -130,13 +154,15 @@
       filesEmptyText={mergeEmpty ? MERGE_EMPTY_TEXT : undefined}
       listLabel="変更ファイル"
       selectedPath={detail.selectedPath}
-      onselect={(path) => void detail.selectPath(path)}
+      onselect={(path) => void repo.log.selectFile(path)}
       oncontextmenu={openMenu}
       diff={detail.diff}
       diffLoading={detail.diffLoading}
       size={fileSize}
       scrollSlot={'commit:' + (shell.activeId ?? '')}
       subjectKey={repo.log.selectedCommit ?? ''}
+      toolbar={viewerSwitch}
+      viewer={viewer.mode === 'plain' ? undefined : viewerPane}
     />
   {/if}
 </div>

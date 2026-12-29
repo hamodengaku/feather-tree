@@ -1,3 +1,4 @@
+import type { ViewerKind } from '../lib/viewerKind.js';
 import type {
   BranchDto,
   Bridge,
@@ -74,6 +75,8 @@ export interface ShellPort {
   readonly preferences: PreferencesDto | null;
   readonly viewMode: LayoutDto['viewMode'];
   readonly mode: ModePort;
+  /** コミットの「変更」タブで、プレーン表示を選んでいるか（決定 38）。アプリを閉じるまで覚える。 */
+  readonly commitPlain: Record<ViewerKind, boolean>;
   /** 操作の最中（ボタンを押せなくする）。 */
   readonly busy: boolean;
 
@@ -129,7 +132,7 @@ export interface RepoPort {
 
   readonly tree: TreePort;
   readonly refs: RefsPort;
-  readonly log: { sync(): Promise<void> };
+  readonly log: { sync(): Promise<void>; release(): void };
   readonly stash: { sync(): Promise<void> };
   readonly unity: { sync(): Promise<void>; clear(): void; release(): void };
   readonly excel: { sync(): Promise<void>; release(): void };

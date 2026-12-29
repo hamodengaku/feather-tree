@@ -404,6 +404,24 @@ describe('Unity モードの窓口', () => {
     expect(second).toBe(2);
   });
 
+  it('commit があれば、そのコミットと親を比べる（決定 38）。元のパスもリポジトリの中かを確かめる', async () => {
+    const id = await openWithEdit();
+    await runGit(dir, ['commit', '-am', 'second']);
+    const oid = (await runGit(dir, ['rev-parse', 'HEAD'])).trim();
+    const input = { session: id, path: 'Assets/Player.prefab', staged: false };
+    const commit = { oid, origPath: null };
+
+    const head = unwrap(await t.api.unity.getView({ ...input, commit }));
+    expect(head).toMatchObject({ format: 'yaml', stageable: false, conflict: null });
+    const node = unwrap(await t.api.unity.getNode({ ...input, commit, nodeId: '101' }));
+    expect(node?.selection).toBeNull();
+    expect(node?.rows.filter((r) => r.state === 'changed').map((r) => [r.before, r.after])).toEqual([['1', '2.5']]);
+
+    const outside = await t.api.unity.getView({ ...input, commit: { oid, origPath: '../x.prefab' } });
+    expect(failure(outside).kind).toBe('invalid-path');
+    expect((await t.api.unity.getView({ ...input, commit: { oid: 'HEAD~1', origPath: null } })).ok).toBe(false);
+  });
+
   it('リポジトリ外のパスは拒否する', async () => {
     const id = await openWithEdit();
     const outside = '..' + String.fromCharCode(47) + 'outside.prefab';

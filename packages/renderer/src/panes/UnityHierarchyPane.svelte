@@ -10,28 +10,29 @@
    * 畳み／展開の計算は純関数（`lib/unityTree.ts`）に置いてある。
    * 初期状態は全折りたたみで、変更のある節までの経路だけが開いている。
    */
-  import { shell } from '../state/index.js';
+  import type { UnityStore } from '../state/unity.svelte.js';
   import { visibleUnityRows } from '../lib/unityTree.js';
   import { adoptedSide, conflictEntryIndex, isConflictNode } from '@feathertree/domain';
   import type { UnityNodeDto } from '@feathertree/ipc';
 
-  const repo = $derived(shell.repo);
+  /** 見せる状態。Unity 差分モードなら作業ツリーのもの、コミットの「変更」タブならコミットのもの（決定 38）。 */
+  const { unity }: { unity: UnityStore } = $props();
 
-  const nodes = $derived(repo.unity.view?.nodes ?? []);
+  const nodes = $derived(unity.view?.nodes ?? []);
   // コンポーネントは名前をクリックするまで畳む（2026-10-02、利用者の指示）。インデントは従来どおり
-  const rows = $derived(visibleUnityRows(nodes, repo.unity.expanded, repo.unity.componentsShown));
+  const rows = $derived(visibleUnityRows(nodes, unity.expanded, unity.componentsShown));
 
   /*
    * 未マージ（2026-10-10）。自分側と相手側は対等なので、決まるまでは削除の斜線も追加・削除の色も付けない。
    * 決まったら（選んだ・自動で決まった）採用側にそのノードが無ければ斜線、あれば強調。
    */
-  const conflict = $derived(repo.unity.view?.conflict ?? null);
+  const conflict = $derived(unity.view?.conflict ?? null);
   const conflictIndex = $derived(conflictEntryIndex(conflict));
   const units = $derived(new Set(conflict?.units ?? []));
 
   /** 採用側の結果: そのノードが残る（kept）・消える（dropped）・未決定や違いなし（null）。 */
   function outcome(node: UnityNodeDto): 'kept' | 'dropped' | null {
-    const side = adoptedSide(conflict, conflictIndex, repo.unity.choices, node.id);
+    const side = adoptedSide(conflict, conflictIndex, unity.choices, node.id);
     if (side === null) return null;
     // 旧側＝自分側、新側＝相手側。added は相手側にだけ、removed は自分側にだけある
     const present = side === 'ours' ? node.mark !== 'added' : node.mark !== 'removed';
@@ -102,9 +103,9 @@
       ここには解決した後の件数だけを出す。
     -->
     <span class="push"></span>
-    {#if repo.unity.scriptsResolved !== null}
-      <span class="hint" title="{String(repo.unity.scriptsResolved)} 件の guid に名前が付きました"
-        >名前 {repo.unity.scriptsResolved} 件</span
+    {#if unity.scriptsResolved !== null}
+      <span class="hint" title="{String(unity.scriptsResolved)} 件の guid に名前が付きました"
+        >名前 {unity.scriptsResolved} 件</span
       >
     {/if}
 
@@ -121,7 +122,7 @@
     {#each rows as row (row.node.id)}
       <div
         class="row {row.node.kind}"
-        class:selected={row.node.id === repo.unity.selectedNode}
+        class:selected={row.node.id === unity.selectedNode}
         class:changed={row.node.mark === 'changed'}
         class:added={row.node.mark === 'added'}
         class:removed={row.node.mark === 'removed'}
@@ -132,14 +133,14 @@
         class:conflicted={isConflictNode(conflict, conflictIndex, row.node.id)}
         style:padding-left="{indentOf(row.node)}px"
         role="treeitem"
-        aria-selected={row.node.id === repo.unity.selectedNode}
+        aria-selected={row.node.id === unity.selectedNode}
         aria-expanded={row.hasChildren ? row.expanded : undefined}
         tabindex="-1"
-        onclick={() => void repo.unity.clickNode(row.node.id, row.node.kind)}
+        onclick={() => void unity.clickNode(row.node.id, row.node.kind)}
         onkeydown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
-            void repo.unity.clickNode(row.node.id, row.node.kind);
+            void unity.clickNode(row.node.id, row.node.kind);
           }
         }}
       >
@@ -152,7 +153,7 @@
             onclick={(event) => {
               // 行の選択とは別の操作。親へ伝えない
               event.stopPropagation();
-              repo.unity.toggleNode(row.node.id);
+              unity.toggleNode(row.node.id);
             }}>{row.expanded ? '▾' : '▸'}</button
           >
         {:else}
@@ -218,7 +219,7 @@
           畳んだコンポーネントの中に変更があれば ● を添える。名前のクリックでも開閉できる。
         -->
         {#if row.node.kind !== 'component' && row.hasComponents}
-          {@const open = repo.unity.componentsShown.has(row.node.id)}
+          {@const open = unity.componentsShown.has(row.node.id)}
           <button
             class="comps"
             type="button"
@@ -227,7 +228,7 @@
             aria-expanded={open}
             onclick={(event) => {
               event.stopPropagation();
-              repo.unity.toggleComponents(row.node.id);
+              unity.toggleComponents(row.node.id);
             }}
             ><svg class="info" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
               <mask id="ft-info-{row.node.id}">
@@ -273,18 +274,18 @@
           <button
             class="resolve"
             type="button"
-            disabled={repo.unity.scriptsIndexing}
+            disabled={unity.scriptsIndexing}
             title="リポジトリ内と Library/PackageCache の .meta を読んで、MonoBehaviour のスクリプト名と PrefabInstance の元 Prefab 名を表示します（git は動きません。ファイル数によっては数秒〜数十秒かかります）"
             onclick={(event) => {
               event.stopPropagation();
-              void repo.unity.indexScripts();
-            }}>{repo.unity.scriptsIndexing ? '検索中…' : 'スクリプト名を検索'}</button
+              void unity.indexScripts();
+            }}>{unity.scriptsIndexing ? '検索中…' : 'スクリプト名を検索'}</button
           >
         {/if}
 
         {#if units.has(row.node.id)}
           <!-- GameObject 単位の解消（2026-10-10）。表記は「採用」に統一（利用者の指示）。同じ側をもう一度押すと選択を外す -->
-          {@const chosen = repo.unity.choices.get(row.node.id)}
+          {@const chosen = unity.choices.get(row.node.id)}
           <span class="pick" role="group" aria-label="採用する側">
             <button
               type="button"
@@ -293,7 +294,7 @@
               title="この GameObject（コンポーネントを含む）は自分側（ours）の内容を残す"
               onclick={(event) => {
                 event.stopPropagation();
-                repo.unity.chooseUnit(row.node.id, 'ours');
+                unity.chooseUnit(row.node.id, 'ours');
               }}>自分側を採用</button
             >
             <button
@@ -303,7 +304,7 @@
               title="この GameObject（コンポーネントを含む）は相手側（theirs）の内容を残す"
               onclick={(event) => {
                 event.stopPropagation();
-                repo.unity.chooseUnit(row.node.id, 'theirs');
+                unity.chooseUnit(row.node.id, 'theirs');
               }}>相手側を採用</button
             >
           </span>

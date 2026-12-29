@@ -24,7 +24,7 @@
     tickStep,
     visibleKeys,
   } from '../lib/animSheet.js';
-  import { shell } from '../state/index.js';
+  import type { UnityStore } from '../state/unity.svelte.js';
   import type { UnityAnimCurveDto, UnityAnimValuePairDto } from '@feathertree/ipc';
 
   /** 左の名前の列の幅（px）。 */
@@ -35,14 +35,15 @@
   const OVERSCAN_PX = 200;
   const ZOOM_STEP = 1.5;
 
-  const repo = $derived(shell.repo);
-  const view = $derived(repo.unity.view);
+  /** 見せる状態。Unity 差分モードなら作業ツリーのもの、コミットの「変更」タブならコミットのもの（決定 38）。 */
+  const { unity }: { unity: UnityStore } = $props();
+  const view = $derived(unity.view);
   const anim = $derived(view?.anim ?? null);
   const staged = $derived(view?.staged ?? false);
   const actionLabel = $derived(staged ? 'アンステージ' : 'ステージ');
 
-  const rows = $derived(anim === null ? [] : sheetRows(anim, repo.unity.collapsedPaths));
-  const zoom = $derived(repo.unity.animZoom);
+  const rows = $derived(anim === null ? [] : sheetRows(anim, unity.collapsedPaths));
+  const zoom = $derived(unity.animZoom);
   const duration = $derived(anim === null ? 1 : sheetDuration(anim));
   const laneWidth = $derived(Math.ceil(duration * zoom) + PAD * 2);
 
@@ -83,7 +84,7 @@
     return out;
   });
 
-  const selected = $derived(repo.unity.selectedKey);
+  const selected = $derived(unity.selectedKey);
   const selectedCurve = $derived(
     anim === null || selected === null ? null : (anim.curves.find((c) => c.id === selected.curveId) ?? null),
   );
@@ -91,20 +92,20 @@
     selectedCurve === null || selected === null ? null : (selectedCurve.times[selected.key] ?? null),
   );
 
-  const detail = $derived(repo.unity.key);
+  const detail = $derived(unity.key);
 
   function xOf(time: number): number {
     return PAD + time * zoom;
   }
 
   function zoomBy(factor: number): void {
-    repo.unity.setAnimZoom(zoom * factor);
+    unity.setAnimZoom(zoom * factor);
   }
 
   /** 全体が器に収まる縮尺にする。 */
   function fit(): void {
     if (viewWidth === 0) return;
-    repo.unity.setAnimZoom((viewWidth - LABEL_WIDTH - PAD * 2) / duration);
+    unity.setAnimZoom((viewWidth - LABEL_WIDTH - PAD * 2) / duration);
   }
 
   function keyTitle(curve: UnityAnimCurveDto, index: number): string {
@@ -214,7 +215,7 @@
                       aria-expanded={!r.collapsed}
                       aria-label={r.collapsed ? '展開する' : '折りたたむ'}
                       title={r.collapsed ? '展開する' : '折りたたむ'}
-                      onclick={() => repo.unity.togglePath(r.path)}>{r.collapsed ? '▸' : '▾'}</button
+                      onclick={() => unity.togglePath(r.path)}>{r.collapsed ? '▸' : '▾'}</button
                     >
                     <span class="name">{r.label}</span>
                     {#if r.mark === 'added' || r.mark === 'removed'}
@@ -251,7 +252,7 @@
                         title={keyTitle(curve, k)}
                         aria-label={keyTitle(curve, k)}
                         aria-pressed={isSelected}
-                        onclick={() => void repo.unity.selectKey(curve.id, k)}>{keyGlyph(curve.kind, mark)}</button
+                        onclick={() => void unity.selectKey(curve.id, k)}>{keyGlyph(curve.kind, mark)}</button
                       >
                     {/each}
                   </div>
@@ -271,14 +272,14 @@
             class="key-stage"
             type="button"
             title={stageTitle}
-            onclick={() => void repo.unity.applySelection(detail.selection)}
+            onclick={() => void unity.applySelection(detail.selection)}
             >1 キーだけ{actionLabel}{detail.alsoStages > 0 ? ' ⚠' : ''}</button
           >
         {/if}
       </div>
       {#if selected === null}
         <p class="empty">ドープシートでキーを選んでください。</p>
-      {:else if repo.unity.keyLoading && detail === null}
+      {:else if unity.keyLoading && detail === null}
         <p class="empty">読み込み中…</p>
       {:else if detail === null || detail.rows.length === 0}
         <p class="empty">表示できる変数がありません。</p>

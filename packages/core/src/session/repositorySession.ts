@@ -37,6 +37,7 @@ import { redactUrl } from '../policy/redactUrl.js';
 import type { AppSettings } from '../settings/schema.js';
 import { pageEntries, type StatusFilter, type StatusPage, type StatusSummary } from './statusView.js';
 import { buildScriptIndex, type ScriptIndex } from './scriptIndex.js';
+import type { CommitFileSource } from './commitFile.js';
 import { UnityViews, type UnityHandle } from './unityViews.js';
 import { unityConflictWrite } from './unityConflict.js';
 import type { ConflictSide } from '@feathertree/unity';
@@ -539,6 +540,13 @@ export class RepositorySession {
     return this.#unity.open(path, staged, names, signal);
   }
 
+  /** コミットの中のファイルを Unity として見る（親 ↔ そのコミット。決定 38）。 */
+  async getUnityCommitView(path: string, commit: CommitFileSource, signal?: AbortSignal): Promise<UnityHandle> {
+    this.#excel.release();
+    const names = { version: this.#scriptIndexVersion, names: this.#scriptIndex?.names ?? NO_NAMES };
+    return this.#unity.openCommit(path, commit, names, signal);
+  }
+
   /** 小分けの続きを求める番号から、いま持っているビューを引く。手放していれば null。 */
   unityViewById(id: string): UnityHandle | null {
     return this.#unity.byId(id);
@@ -609,6 +617,12 @@ export class RepositorySession {
   async getExcelComparison(path: string, signal?: AbortSignal): Promise<ExcelHandle> {
     this.#unity.release();
     return this.#excel.open(path, signal);
+  }
+
+  /** コミットの中のファイルを Excel として見る（親 ↔ そのコミット。決定 38）。 */
+  async getExcelCommitComparison(path: string, commit: CommitFileSource, signal?: AbortSignal): Promise<ExcelHandle> {
+    this.#unity.release();
+    return this.#excel.openCommit(path, commit, signal);
   }
 
   /** トークンが今の比較を指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */

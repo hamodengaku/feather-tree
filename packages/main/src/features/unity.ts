@@ -1,4 +1,4 @@
-import { unityConflictToken } from '@feathertree/core';
+import { unityConflictToken, type CommitFileSource, type UnityHandle } from '@feathertree/core';
 import { HandlerError } from '../errors.js';
 import type { Host } from '../host/host.js';
 import type { Handlers } from './types.js';
@@ -12,17 +12,31 @@ function releaseUnityViews(host: Host): void {
   for (const session of host.deps.sessions()?.all() ?? []) session.releaseUnityView();
 }
 
+interface ViewInput {
+  readonly session: string;
+  readonly path: string;
+  readonly staged: boolean;
+  readonly commit?: CommitFileSource | undefined;
+}
+
 /** Unity 差分（決定 32）。 */
 export function unityHandlers(host: Host): Handlers<'unity'> {
+  /** 作業ツリーのビューか、コミットのビュー（決定 38）。持っていればそれを返す。 */
+  const viewOf = ({ session, path, staged, commit }: ViewInput, signal: AbortSignal): Promise<UnityHandle> => {
+    const target = host.session(session);
+    host.inRoot(target, path);
+    if (commit === undefined) return target.getUnityView(path, staged, signal);
+    if (commit.origPath !== null) host.inRoot(target, commit.origPath);
+    return target.getUnityCommitView(path, commit, signal);
+  };
+
   return {
     /*
      * **概要だけを返す。** ヒエラルキーは getPage で小分けに、プロパティの表は getNode で 1 ノードずつ取る。
      * 全部を 1 回で送ると、構造化クローンは同期なので main も画面も止まる（決定 36）。
      */
-    getView: async ({ session, path, staged }, ctx) => {
-      const target = host.session(session);
-      host.inRoot(target, path);
-      const view = await target.getUnityView(path, staged, ctx.signal);
+    getView: async (input, ctx) => {
+      const view = await viewOf(input, ctx.signal);
       const { format, stageable, refusal, changedNodeCount, pages, conflict, anim } = view.head;
       return {
         view: view.id,
@@ -58,10 +72,8 @@ export function unityHandlers(host: Host): Handlers<'unity'> {
      * `.anim` の選んだキー 1 つ（決定 32 の 2026-11-26 追記）。getNode と同じく、ここで初めてキーの中身を開き、
      * ステージの座標もここで計算して載せる（renderer は既存の stageHunks / unstageHunks に流すだけ）。
      */
-    getKey: async ({ session, path, staged, curveId, key }, ctx) => {
-      const target = host.session(session);
-      host.inRoot(target, path);
-      const view = await target.getUnityView(path, staged, ctx.signal);
+    getKey: async ({ curveId, key, ...input }, ctx) => {
+      const view = await viewOf(input, ctx.signal);
       const detail = await view.key(curveId, key);
       if (detail === null) return null;
       return {
@@ -88,10 +100,8 @@ export function unityHandlers(host: Host): Handlers<'unity'> {
      * stageHunks / unstageHunks にそのまま流せる。新しいステージ用の口は増やさない
      * （パッチ本体を renderer から受け取らない決定はそのまま保たれる）。
      */
-    getNode: async ({ session, path, staged, nodeId }, ctx) => {
-      const target = host.session(session);
-      host.inRoot(target, path);
-      const view = await target.getUnityView(path, staged, ctx.signal);
+    getNode: async ({ nodeId, ...input }, ctx) => {
+      const view = await viewOf(input, ctx.signal);
       const detail = await view.node(nodeId);
       if (detail === null) return null;
       return {

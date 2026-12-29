@@ -738,7 +738,7 @@ export interface ExcelViewDto {
   /** 以降の getSheet / getRows / getCell に添える。キャッシュが作り直されていれば diff-stale になる。 */
   readonly token: string;
   readonly path: string;
-  /** HEAD 側を読んだパス（リネームなら元のパス）。 */
+  /** 変更前（HEAD か親コミット）を読んだパス（リネームなら元のパス）。 */
   readonly headPath: string;
   /** 未マージのときは old = 自分側（ours）、new = 相手側（theirs）。決定 34。 */
   readonly old: ExcelSideDto;

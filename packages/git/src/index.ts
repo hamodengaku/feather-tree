@@ -104,7 +104,7 @@ export {
   streamIndexBlobFiltered,
   writeWorktreeBytes,
 } from './commands/blob.js';
-export type { BlobBytes, BlobBytesOptions, BlobRevision, BlobStreamed, BlobText, FilteredRevision } from './commands/blob.js';
+export type { BlobBytes, BlobBytesOptions, BlobRevision, BlobStreamed, BlobText, CommitRevision, FilteredRevision } from './commands/blob.js';
 export { getFileDiff, getUntrackedFileDiff, streamFileDiff } from './commands/diff.js';
 export type { DiffOptions, DiffSide } from './commands/diff.js';
 export {

@@ -1,5 +1,6 @@
 import type { CommitSummaryDto } from '@feathertree/ipc';
 import { ChangeSet } from './changeSet.svelte.js';
+import { CommitViewer, type CommitFile } from './commitViewer.svelte.js';
 import type { RepoPort } from './ports.js';
 
 /**
@@ -22,6 +23,8 @@ export class LogStore {
   detailTab = $state<'info' | 'changes'>('info');
   /** 選んだコミットの変更ファイルと、その中の 1 ファイルの diff。 */
   readonly detail: ChangeSet<string>;
+  /** その 1 ファイルを Unity / Excel の画面で見せる（決定 38）。 */
+  readonly viewer: CommitViewer;
 
   /**
    * いま持っている履歴の鍵（世代と範囲）。null なら持っていない。
@@ -38,8 +41,17 @@ export class LogStore {
       keyOf: (oid) => oid,
       files: (oid) => api.log.commitFiles({ session: repo.sessionId, oid }),
       diff: (oid, path) => api.log.commitDiff({ session: repo.sessionId, oid, path }),
+      wantsDiff: () => this.viewer.mode === 'plain',
       onError: (error) => repo.shell.report(error, repo.id),
     });
+    this.viewer = new CommitViewer(repo, () => this.#selectedFile);
+  }
+
+  /** 「変更」タブで選んでいるファイル。 */
+  get #selectedFile(): CommitFile | null {
+    const { subject, selectedPath: path, files } = this.detail;
+    if (subject === null || path === null) return null;
+    return { oid: subject, path, origPath: files.find((f) => f.path === path)?.origPath ?? null };
   }
 
   get #stamp(): string {
@@ -54,8 +66,9 @@ export class LogStore {
   /** 履歴を、世代と範囲に合わせる（コミットログモードが呼ぶ）。合っていれば何もしない。 */
   async sync(): Promise<void> {
     if (this.#repo.id === null) return;
-    if (this.#loadedStamp === this.#stamp) return;
-    await this.#loadFirstPage();
+    if (this.#loadedStamp !== this.#stamp) await this.#loadFirstPage();
+    // ほかのモードにいる間に手放したものを取り直す（出していれば何もしない）
+    if (this.#repo.active) await this.viewer.sync();
   }
 
   /** 次に見せるときに取り直させる（「更新」を押したとき。履歴は main が中身を持たないので、世代が進まない）。 */
@@ -113,11 +126,32 @@ export class LogStore {
   async select(oid: string): Promise<void> {
     if (this.#repo.id === null || this.selectedCommit === oid) return;
     this.selectedCommit = oid;
-    await this.detail.show(oid);
+    const files = this.detail.show(oid);
+    // 前のコミットのファイルの選択は外れている。一覧を待たずに手放す
+    await Promise.all([files, this.viewer.sync()]);
+  }
+
+  /** 「変更」タブでファイルを選ぶ。いまの見せ方に要るものだけを取る。 */
+  async selectFile(path: string): Promise<void> {
+    await Promise.all([this.detail.selectPath(path), this.viewer.sync()]);
+  }
+
+  /** 見せ方を切り替える（決定 38）。同じ種類のファイルでは、次からもその見せ方で開く。 */
+  async setPlain(plain: boolean): Promise<void> {
+    const kind = this.viewer.kind;
+    if (kind === null) return;
+    this.#repo.shell.commitPlain[kind] = plain;
+    await Promise.all([this.detail.syncDiff(), this.viewer.sync()]);
+  }
+
+  /** コミットログモードを離れた。重いものを手放す（選択は残し、戻ったときに取り直す）。 */
+  release(): void {
+    this.viewer.release();
   }
 
   dispose(): void {
     this.#seq += 1;
     this.detail.clear();
+    this.viewer.dispose();
   }
 }

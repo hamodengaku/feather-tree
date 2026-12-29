@@ -13,15 +13,16 @@
    * **`<table>` は使わない。** 未変更行の 2 列結合を colspan でやると、行数が数千に
    * なったときに仮想化と両立しない。grid なら `grid-column: span 2` で同じ見た目になる。
    */
-  import { shell } from '../state/index.js';
+  import type { UnityStore } from '../state/unity.svelte.js';
   import { adoptedSide, conflictEntryIndex, isConflictNode, unityColumnLabels } from '@feathertree/domain';
   import type { UnityRowDto } from '@feathertree/ipc';
   import { PaneSize, resizeDrag } from '../lib/paneSize.svelte.js';
 
-  const repo = $derived(shell.repo);
+  /** 見せる状態。Unity 差分モードなら作業ツリーのもの、コミットの「変更」タブならコミットのもの（決定 38）。 */
+  const { unity }: { unity: UnityStore } = $props();
 
-  const detail = $derived(repo.unity.node);
-  const view = $derived(repo.unity.view);
+  const detail = $derived(unity.node);
+  const view = $derived(unity.view);
   const staged = $derived(view?.staged ?? false);
   // 未マージなら 変更前 / 変更後 ではなく 自分側 / 相手側
   const columns = $derived(unityColumnLabels(view?.conflict ?? null));
@@ -32,7 +33,7 @@
   const conflict = $derived(view?.conflict ?? null);
   const conflictIndex = $derived(conflictEntryIndex(conflict));
   const adopted = $derived(
-    detail === null ? null : adoptedSide(conflict, conflictIndex, repo.unity.choices, detail.nodeId),
+    detail === null ? null : adoptedSide(conflict, conflictIndex, unity.choices, detail.nodeId),
   );
   // 両側が変えた衝突のノードなら、変わった行を強調色（コンフリ色）で出す
   const conflictNode = $derived(detail === null ? false : isConflictNode(conflict, conflictIndex, detail.nodeId));
@@ -43,20 +44,20 @@
    * 3 列目は残り全部（minmax(0, 1fr)）。
    *
    * ドラッグの扱いはペインの分割線と同じ（SplitPane の PaneSize と resizeDrag）。見た目だけが違う
-   * （見出しの中の細い縦線）。幅は**設定に保存しない**ので、保存先はタブの状態（repo.unity）にしてある。
+   * （見出しの中の細い縦線）。幅は**設定に保存しない**ので、保存先はタブの状態（unity）にしてある。
    */
   const COLUMN_MIN = 60;
   const COLUMN_MAX = 1200;
   const keyColumn = new PaneSize({
-    read: () => repo.unity.keyColumnWidth,
-    save: (px) => (repo.unity.keyColumnWidth = px),
+    read: () => unity.keyColumnWidth,
+    save: (px) => (unity.keyColumnWidth = px),
     min: () => COLUMN_MIN,
     max: () => COLUMN_MAX,
     axis: 'x',
   });
   const oldColumn = new PaneSize({
-    read: () => repo.unity.oldColumnWidth,
-    save: (px) => (repo.unity.oldColumnWidth = px),
+    read: () => unity.oldColumnWidth,
+    save: (px) => (unity.oldColumnWidth = px),
     min: () => COLUMN_MIN,
     max: () => COLUMN_MAX,
     axis: 'x',
@@ -64,7 +65,7 @@
 
   /** 選択中のノードの名前（見出しに出す）。 */
   const nodeName = $derived(
-    view?.nodes.find((n) => n.id === repo.unity.selectedNode)?.name ?? '',
+    view?.nodes.find((n) => n.id === unity.selectedNode)?.name ?? '',
   );
 
   const nodeSelection = $derived(detail?.selection ?? null);
@@ -95,15 +96,15 @@
         class="node-stage"
         type="button"
         title="このノードの変更をまとめて{actionLabel}します（配下のコンポーネントは含みません）"
-        onclick={() => void repo.unity.applySelection(nodeSelection)}
+        onclick={() => void unity.applySelection(nodeSelection)}
         >コンポーネントを{actionLabel}</button
       >
     {/if}
   </div>
 
-  {#if repo.unity.selectedNode === null}
+  {#if unity.selectedNode === null}
     <p class="empty">左でゲームオブジェクトかコンポーネントを選んでください。</p>
-  {:else if repo.unity.nodeLoading && detail === null}
+  {:else if unity.nodeLoading && detail === null}
     <p class="empty">読み込み中…</p>
   {:else if detail === null || detail.rows.length === 0}
     <p class="empty">表示できる変数がありません。</p>
@@ -166,7 +167,7 @@
                 class="row-stage"
                 type="button"
                 title={rowTitle(row)}
-                onclick={() => void repo.unity.applySelection(row.selection)}
+                onclick={() => void unity.applySelection(row.selection)}
               >
                 1 パラメータだけ{actionLabel}{row.alsoStages > 0 ? ' ⚠' : ''}
               </button>

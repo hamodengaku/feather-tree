@@ -10,6 +10,8 @@ export interface ChangeSetOptions<S> {
   readonly files: (subject: S) => Promise<Result<readonly CommitFileChangeDto[]>>;
   /** 対象の中の 1 ファイルの diff を取る。 */
   readonly diff: (subject: S, path: string) => Promise<Result<FileDiffDto | null>>;
+  /** そのファイルの diff が要るか（ほかの見せ方をしている間は取らない。決定 38）。省けば常に要る。 */
+  readonly wantsDiff?: (path: string) => boolean;
   /** 取得の失敗を知らせる先。 */
   readonly onError: (error: FtErrorDto) => void;
 }
@@ -23,6 +25,7 @@ export interface ChangeSetOptions<S> {
  */
 export class ChangeSet<S> {
   readonly #keyOf: (subject: S) => string;
+  readonly #wantsDiff: (path: string) => boolean;
   readonly #files: Resource<S, readonly CommitFileChangeDto[]>;
   readonly #diff: Resource<{ readonly subject: S; readonly path: string }, FileDiffDto | null>;
 
@@ -33,6 +36,7 @@ export class ChangeSet<S> {
 
   constructor(options: ChangeSetOptions<S>) {
     this.#keyOf = options.keyOf;
+    this.#wantsDiff = options.wantsDiff ?? (() => true);
     this.#files = new Resource({
       fetch: (subject) => options.files(subject),
       keyOf: options.keyOf,
@@ -91,7 +95,13 @@ export class ChangeSet<S> {
   async selectPath(path: string): Promise<void> {
     if (this.#subject === null) return;
     this.selectedPath = path;
-    await this.#diff.ensure(this.#diffKey);
+    await this.syncDiff();
+  }
+
+  /** 選んでいるファイルの diff を、要るときだけ取る。要らなくなっていれば手放す。 */
+  async syncDiff(): Promise<void> {
+    const path = this.selectedPath;
+    await this.#diff.ensure(path !== null && this.#wantsDiff(path) ? this.#diffKey : null);
   }
 
   /** 見ているものを畳む。飛んでいる要求も無効にする。 */

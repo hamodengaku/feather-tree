@@ -39,7 +39,7 @@ async function show(setup?: (fake: FakeApi) => void) {
   tl = booted.tl;
   await booted.shell.repo.tree.select({ path: 'Assets/Run.anim', side: 'unstaged' });
   const { default: UnityPane } = await import('../../src/panes/UnityPane.svelte');
-  const result = tl.render(UnityPane);
+  const result = tl.render(UnityPane, { props: { unity: booted.shell.repo.unity } });
   await settle();
   return { ...booted, ...result };
 }

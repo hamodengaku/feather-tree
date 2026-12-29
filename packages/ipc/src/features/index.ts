@@ -90,6 +90,7 @@ import {
   operationTarget,
   refName,
   repoPath,
+  commitFile,
   session,
   stashRef,
   statusFilter,
@@ -219,16 +220,26 @@ const diff = {
 
 /** Unity 差分（決定 32）。 */
 const unity = {
-  /** 解析して概要を返す。続きは `getPage`。セッションごとに最新の要求だけが生きる（前の解析は止まる）。 */
-  getView: query({ session, path: repoPath, staged: boolean() }).returns<UnityViewHeadDto>(),
+  /**
+   * 解析して概要を返す。続きは `getPage`。セッションごとに最新の要求だけが生きる（前の解析は止まる）。
+   * `commit` があれば作業ツリーではなく、そのコミットと親を比べる（決定 38。`staged` は見ない）。getNode / getKey も同じ。
+   */
+  getView: query({ session, path: repoPath, staged: boolean(), commit: optional(commitFile) }).returns<UnityViewHeadDto>(),
   /** 小分けの 1 枚。ビューが手放されていれば `cancelled`（新しいビューの取得が続くので、失敗として見せない）。 */
   getPage: query({ session, view: string({ max: 64 }), page: int({ min: 0 }) }).returns<UnityViewPageDto>(),
-  getNode: query({ session, path: repoPath, staged: boolean(), nodeId: string({ max: 1024 }) }).returns<UnityNodeDetailDto | null>(),
+  getNode: query({
+    session,
+    path: repoPath,
+    staged: boolean(),
+    commit: optional(commitFile),
+    nodeId: string({ max: 1024 }),
+  }).returns<UnityNodeDetailDto | null>(),
   /** `.anim` の選んだキー 1 つの表（決定 32 の 2026-11-26 追記）。git は動かない（ビューのキャッシュから作る）。 */
   getKey: query({
     session,
     path: repoPath,
     staged: boolean(),
+    commit: optional(commitFile),
     curveId: string({ max: 8192 }),
     key: int({ min: 0 }),
   }).returns<UnityAnimKeyDetailDto | null>(),
@@ -253,7 +264,8 @@ const unity = {
 /** Excel 差分（決定 33・34）。 */
 const excel = {
   listFiles: query({ session }).returns<ExcelFileListDto>(),
-  getView: query({ session, path: repoPath }).returns<ExcelViewDto>(),
+  /** `commit` があれば HEAD ↔ 作業ツリーではなく、そのコミットと親を比べる（決定 38）。 */
+  getView: query({ session, path: repoPath, commit: optional(commitFile) }).returns<ExcelViewDto>(),
   getSheet: query({ session, token: string({ max: 1024 }), sheet: int({ min: 0 }) }).returns<ExcelSheetLayoutDto>(),
   /** 揃えた行 start から count 行。範囲は main が丸める。 */
   getRows: query({

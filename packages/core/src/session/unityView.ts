@@ -62,12 +62,6 @@ import {
 import type { WorktreeMatch } from './conflict/overwrite.js';
 import type { ConflictWorktree } from './conflict/worktree.js';
 
-/** Unity モードが解釈できるファイル。1 か所で決める（増やすときはここだけ）。 */
-const UNITY_EXTENSIONS = ['.prefab', '.unity', '.anim'] as const;
-
-/** `.anim`（AnimationClip）。ヒエラルキーではなくドープシートで見せる（決定 32 の 2026-11-26 追記）。 */
-const ANIM_EXTENSION = '.anim';
-
 export type UnityFormat =
   /** テキストの Unity YAML（Prefab / シーン）。展開できる。 */
   | 'yaml'
@@ -139,15 +133,6 @@ export interface UnityRow {
   readonly selection: readonly HunkPick[] | null;
   /** その 1 行を押すと**一緒に入ってしまう**他の変更行の数（git の粒度は行まで）。 */
   readonly alsoStages: number;
-}
-
-export function isUnityPath(path: string): boolean {
-  const lower = path.toLowerCase();
-  return UNITY_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
-export function isAnimPath(path: string): boolean {
-  return path.toLowerCase().endsWith(ANIM_EXTENSION);
 }
 
 /** 選んだキー 1 つの表と、「1 キーだけステージ」の座標。 */

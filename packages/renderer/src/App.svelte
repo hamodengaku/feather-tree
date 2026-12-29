@@ -217,7 +217,7 @@
               <ExcelFileListPane />
               <SplitPane size={excelListSize} />
             {/if}
-            <ExcelPane />
+            <ExcelPane ex={shell.repo.excel} />
           {:else}
             <!--
               差分モード・Stash 保存モード・Unity モードは**同じ土台**（決定 31 / 32）。
@@ -228,7 +228,7 @@
             <WorkingTreePane />
             <SplitPane size={centerSize} />
             {#if viewMode === 'unity'}
-              <UnityPane />
+              <UnityPane unity={shell.repo.unity} />
             {:else}
               <DiffPane />
             {/if}

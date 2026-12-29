@@ -9,8 +9,27 @@ import type { ExcelBlockReasonDto, ExcelSheetSummaryDto, ExcelSideDto, ExcelSide
 
 export type ExcelSideName = 'old' | 'new';
 
+/** 比べている組。`worktree` は HEAD ↔ 作業ツリー、`commit` は親コミット ↔ そのコミット（決定 38）。 */
+export type ExcelBase = 'worktree' | 'commit';
+
+/** コミットの版に固有の案内。作業ツリーと同じ言い方でよい状態は undefined。 */
+function commitNotice(side: ExcelSideName, state: ExcelSideStateDto): string | undefined {
+  switch (state) {
+    case 'absent':
+      return side === 'old' ? '親コミットにはありません（このコミットで追加したファイルです）。' : 'このコミットで削除されています。';
+    case 'lfs-pointer':
+      return 'Git LFS のポインタのままです。Git LFS が導入されていない（git lfs install 前の）可能性があります。';
+    case 'unavailable':
+      return '取り出せませんでした（時間切れなど）。ほかのファイルを選んでから戻ると、やり直せます。';
+    default:
+      return undefined;
+  }
+}
+
 /** 側ごとの状態の案内。ok なら null。 */
-export function sideNotice(side: ExcelSideName, state: ExcelSideStateDto): string | null {
+export function sideNotice(side: ExcelSideName, state: ExcelSideStateDto, base: ExcelBase = 'worktree'): string | null {
+  const special = base === 'commit' ? commitNotice(side, state) : undefined;
+  if (special !== undefined) return special;
   switch (state) {
     case 'ok':
       return null;
@@ -43,8 +62,9 @@ export function sideNotice(side: ExcelSideName, state: ExcelSideStateDto): strin
 }
 
 /** 側の見出し（値バー・グリッドの上）。未マージなら自分側 ｜ 相手側（決定 34）。 */
-export function sideLabel(side: ExcelSideName, conflict = false): string {
+export function sideLabel(side: ExcelSideName, conflict = false, base: ExcelBase = 'worktree'): string {
   if (conflict) return side === 'old' ? '自分側（ours・現在のブランチ）' : '相手側（theirs・取り込む側）';
+  if (base === 'commit') return side === 'old' ? '旧版（親コミット）' : '新版（このコミット）';
   return side === 'old' ? '旧版（HEAD）' : '新版（作業ツリー）';
 }
 

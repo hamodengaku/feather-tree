@@ -1,5 +1,5 @@
 import { commandError } from '../execution/checked.js';
-import { gitCommand } from '../execution/descriptor.js';
+import { gitCommand, shortOid } from '../execution/descriptor.js';
 import { GitCancelledError } from '../execution/errors.js';
 import { classifyGitFailure } from '../execution/failure.js';
 import { runGitStream } from '../execution/spawnGit.js';
@@ -15,15 +15,26 @@ import type { GitContext } from './context.js';
  *   - `'index'`… インデックスの内容（未ステージの「変更前」／ステージ済みの「変更後」）
  *   - `'base'` / `'ours'` / `'theirs'` … 未マージのときの index の段 `:1:` / `:2:` / `:3:`
  *     （コンフリクト中の比較用。段が欠けていれば「その版に無い」で null）
+ *   - `CommitRevision` … コミット 1 点か、その親（決定 38）
  *
  * **`--` を置けない**（`<rev>:<path>` は 1 トークンで、`show -- HEAD:x` はパス扱いになる）。
- * 代わりに**このトークンは必ず `HEAD:` か `:` で始まる**——`<rev>` はここにある固定文字列で
- * renderer からは渡らないので、先頭が `-` になる余地が構造的に無い
+ * 代わりに**このトークンは必ず `HEAD:` か `:` か 16 進の文字で始まる**——`<rev>` はここにある固定文字列か、
+ * `revisionSpec` が 16 進だけと確かめたコミット id なので、先頭が `-` になる余地が構造的に無い
  * （docs/02-git-command-map.md「名前渡しの規則」の注記）。
  */
-export type BlobRevision = 'HEAD' | 'index' | 'base' | 'ours' | 'theirs';
+export type BlobRevision = NamedRevision | CommitRevision;
 
-const REVISION_SPEC: Record<BlobRevision, string> = {
+type NamedRevision = 'HEAD' | 'index' | 'base' | 'ours' | 'theirs';
+
+/** コミットの版（決定 38）。`parent` なら第 1 親。親が無ければ「その版に無い」になる。 */
+export interface CommitRevision {
+  readonly oid: string;
+  readonly parent: boolean;
+}
+
+const OID = /^[0-9a-f]{4,64}$/i;
+
+const REVISION_SPEC: Record<NamedRevision, string> = {
   HEAD: 'HEAD:',
   index: ':',
   base: ':1:',
@@ -33,10 +44,17 @@ const REVISION_SPEC: Record<BlobRevision, string> = {
 
 /**
  * 版のトークンの頭（`<rev>:<path>` の `<rev>:` 部分）。#48 の `show` と #49 の `cat-file --filters` で共有し、
- * 実行ログに出すトークンもここから作る（引数と同じ形）。固定表なので先頭が `-` になる余地が無い。
+ * 実行ログに出すトークンもここから作る（引数と同じ形）。固定表か 16 進のコミット id なので、先頭が `-` になる余地が無い。
  */
 export function revisionSpec(revision: BlobRevision): string {
-  return REVISION_SPEC[revision];
+  if (typeof revision === 'string') return REVISION_SPEC[revision];
+  if (!OID.test(revision.oid)) throw new RangeError('コミット id の形ではありません');
+  return revision.oid + (revision.parent ? '^:' : ':');
+}
+
+/** 実行ログに出す頭。コミット id は短くする（ほかの履歴の行と揃える）。 */
+function revisionLabel(revision: BlobRevision): string {
+  return revisionSpec(typeof revision === 'string' ? revision : { ...revision, oid: shortOid(revision.oid) });
 }
 
 /*
@@ -49,7 +67,7 @@ const SHOW_BLOB = gitCommand({
       id: 48,
       title: 'blob の全文取得（Unity 展開用）',
       command:
-        '`show HEAD:<path>` / `show :<path>` / `show :<n>:<path>`（n = 1 / 2 / 3。未マージのときだけ。決定 32）',
+        '`show HEAD:<path>` / `show :<path>` / `show :<n>:<path>`（n = 1 / 2 / 3。未マージのときだけ。決定 32） / `show <sha>:<path>` / `show <sha>^:<path>`（決定 38）',
     },
   ],
   kind: 'read',
@@ -58,7 +76,7 @@ const SHOW_BLOB = gitCommand({
   args: (revision: BlobRevision, path: string) => ['show', revisionSpec(revision) + path],
   // 見出しは以前の実行ログのまま（HEAD と index はパスだけ、index の段は段の印つき）
   label: (revision: BlobRevision, path: string) =>
-    revision === 'HEAD' || revision === 'index' ? ['show', path] : ['show', revisionSpec(revision) + path],
+    revision === 'HEAD' || revision === 'index' ? ['show', path] : ['show', revisionLabel(revision) + path],
   // その版に無い（新規ファイルなど）は失敗ではない。readBlobText が null を返す条件と同じ
   benign: (exit) => isMissingBlob(exit.stderr),
 });
@@ -67,16 +85,16 @@ const CAT_FILE = gitCommand({
   rows: [
     {
       id: 49,
-      title: 'HEAD 版・index の段の実体取得（Excel 差分用・smudge 済み）',
+      title: 'HEAD 版・index の段・コミットの版の実体取得（Excel 差分用・smudge 済み）',
       command:
-        '`cat-file --filters HEAD:<path>` / `cat-file --filters :<n>:<path>`（n = 2 / 3。未マージのときだけ。決定 34）',
+        '`cat-file --filters HEAD:<path>` / `cat-file --filters :<n>:<path>`（n = 2 / 3。未マージのときだけ。決定 34） / `cat-file --filters <sha>:<path>` / `cat-file --filters <sha>^:<path>`（決定 38）',
     },
   ],
   kind: 'read',
   activity: 'view',
   timeout: 'diff',
   args: (revision: FilteredRevision, path: string) => ['cat-file', '--filters', revisionSpec(revision) + path],
-  label: (revision: FilteredRevision, path: string) => ['cat-file', revisionSpec(revision) + path],
+  label: (revision: FilteredRevision, path: string) => ['cat-file', revisionLabel(revision) + path],
   // その版に無いのは失敗ではない。readBlobFiltered が null を返す条件と同じ
   benign: (exit, revision) => isMissingIn(revision, exit.stderr),
 });
@@ -147,13 +165,14 @@ export async function streamBlob(
 }
 
 /**
- * #49 の「その版にそのパスが無い」か。HEAD 版と index の段で見る文面が違う（execution/failure.ts）。
+ * #49 の「その版にそのパスが無い」か。コミット（HEAD を含む）と index の段で見る文面が違う（execution/failure.ts）。
  * どちらも、smudge の失敗の定型文は「無い」にしない（LFS の実体が取れないのを新規ファイルと取り違えない）。
  */
 function isMissingIn(revision: FilteredRevision, stderr: string): boolean {
   const reasons = classifyGitFailure(stderr);
   if (reasons.includes('filter-failed')) return false;
-  return reasons.includes(revision === 'HEAD' ? 'head-path-missing' : 'stage-path-missing');
+  const committed = revision === 'HEAD' || typeof revision !== 'string';
+  return reasons.includes(committed ? 'head-path-missing' : 'stage-path-missing');
 }
 
 /** 利用者が中止したか（await を挟むと変わるので、式の型の絞り込みに頼らず毎回読む）。 */
@@ -195,18 +214,18 @@ export function readHeadBlobFiltered(
 }
 
 /**
- * #49 が読む版。`HEAD` か、未マージのときの index の段（決定 34）。
+ * #49 が読む版。`HEAD` か、未マージのときの index の段（決定 34）か、コミットの版（決定 38）。
  *   - `ours`   … `:2:` 自分側
  *   - `theirs` … `:3:` 相手側
  * 共通祖先（`:1:`）は読まない（2026-10-09 に値バーの表示をやめた）。
  */
 /** #49 で読む版（Excel は共通祖先を読まない。index の段 0 は作業ツリーと同じなので要らない）。 */
-export type FilteredRevision = Extract<BlobRevision, 'HEAD' | 'ours' | 'theirs'>;
+export type FilteredRevision = Extract<BlobRevision, 'HEAD' | 'ours' | 'theirs'> | CommitRevision;
 
 /**
  * 対応表 #49 の本体。版ごとの違いはトークンの頭と「無い」の文面だけ。
  *
- * トークンは必ず `HEAD:` か `:<n>:` で始まり、頭は上の固定表から引く（renderer からは渡らない）ので、
+ * トークンの頭は `revisionSpec` が作る（固定表か、16 進だけと確かめたコミット id）ので、
  * 先頭が `-` になる余地が無い（`--` を置けない理由は #48 と同じ）。
  * その版にそのパスが無ければ null。
  */

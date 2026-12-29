@@ -17,9 +17,12 @@
   import UnityHierarchyPane from './UnityHierarchyPane.svelte';
   import UnityPropertyPane from './UnityPropertyPane.svelte';
   import { shell } from '../state/index.js';
+  import type { UnityStore } from '../state/unity.svelte.js';
   import { unchosenCount, writeBlocker } from '@feathertree/domain';
 
   const repo = $derived(shell.repo);
+  /** 見せる状態。Unity 差分モードなら作業ツリーのもの、コミットの「変更」タブならコミットのもの（決定 38）。 */
+  const { unity }: { unity: UnityStore } = $props();
 
   const widthSize = layoutSize(shell, 'unityHierarchyWidth');
   const width = $derived(widthSize.value);
@@ -29,8 +32,7 @@
    * 選んだファイルが変わった瞬間に取る。Unity モードが出しているときだけなので、
    * **差分モードでいる限り #48 も diff も 1 度も走らない**。
    */
-  const view = $derived(repo.unity.view);
-  const selected = $derived(repo.tree.selected);
+  const view = $derived(unity.view);
 
   /** ステージできない理由を日本語にする。**黙ってボタンを消さない**（F-5）。 */
   function refusalText(refusal: string | null): string {
@@ -60,17 +62,17 @@
 
   const notice = $derived(view === null ? '' : refusalText(view.refusal));
   const conflict = $derived(view?.conflict ?? null);
-  const rest = $derived(unchosenCount(conflict, repo.unity.choices));
-  const blocker = $derived(writeBlocker(conflict, repo.unity.choices));
+  const rest = $derived(unchosenCount(conflict, unity.choices));
+  const blocker = $derived(writeBlocker(conflict, unity.choices));
 </script>
 
 <section class="unity-pane" aria-label="Unity 差分">
-  {#if selected === null}
+  {#if !unity.hasFile}
     <p class="empty">ファイルを選択すると Prefab・アニメーションの中身を表示します。</p>
-  {:else if repo.unity.loading && view === null}
+  {:else if unity.loading && view === null}
     <p class="empty">読み込み中…</p>
-  {:else if repo.unity.error !== null}
-    <p class="empty error">{repo.unity.error.message}</p>
+  {:else if unity.error !== null}
+    <p class="empty error">{unity.error.message}</p>
   {:else if view === null}
     <p class="empty">読み込み中…</p>
   {:else if view.format === 'not-prefab'}
@@ -86,10 +88,10 @@
       {#if notice !== ''}
         <p class="notice">{notice}</p>
       {/if}
-      {#if repo.unity.loading}
+      {#if unity.loading}
         <p class="notice">読み込み中…</p>
       {/if}
-      <UnityAnimPane />
+      <UnityAnimPane {unity} />
     {/if}
   {:else}
     {#if conflict !== null}
@@ -102,7 +104,7 @@
       <ConflictBar
         busy={shell.busy}
         onabort={() => void repo.refs.abortMerge()}
-        onapply={() => void repo.unity.writeResolution()}
+        onapply={() => void unity.writeResolution()}
         applyDisabled={blocker !== null}
         applyTitle={blocker ?? '採用した側で組み立てた結果を、作業ツリーのファイルに書き込みます（ステージはしません）'}
       >
@@ -125,13 +127,13 @@
         読み込み直し（ステージの直後など）の間も、前の中身を出したまま帯だけ出す。
         消してから出し直すとヒエラルキーのスクロールが毎回先頭へ戻る。
       -->
-      {#if repo.unity.loading}
+      {#if unity.loading}
         <p class="notice">読み込み中…</p>
       {/if}
       <div class="split" style:grid-template-columns="{width}px 6px minmax(240px, 1fr)">
-        <UnityHierarchyPane />
+        <UnityHierarchyPane {unity} />
         <SplitPane size={widthSize} />
-        <UnityPropertyPane />
+        <UnityPropertyPane {unity} />
       </div>
     {/if}
   {/if}

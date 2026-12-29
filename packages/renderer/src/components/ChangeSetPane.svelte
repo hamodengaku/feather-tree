@@ -6,8 +6,11 @@
    * 状態は state/changeSet.svelte.ts の `ChangeSet` が持ち、ここは props で受けた値を描くだけ
    * （`shell` には頼らない。利用側のペインが取り出して渡す）。
    *
+   * コミットの詳細は、右側に見せ方の切り替え（toolbar）と Unity / Excel の画面（viewer）を差し込む（決定 38）。
+   *
    * 右の diff は読み取り専用で、DiffView に操作の口を何も渡さない（過去のコミットや stash からはステージできないため）。
    */
+  import type { Snippet } from 'svelte';
   import type { CommitFileChangeDto, FileDiffDto } from '@feathertree/ipc';
   import SplitPane from './SplitPane.svelte';
   import DiffView from './DiffView.svelte';
@@ -35,6 +38,10 @@
     scrollSlot: string;
     /** 見ている対象（コミット・stash）の同一性。選んだファイルと組にして、変わったときだけ先頭へ戻す。 */
     subjectKey: string;
+    /** 右側の上端に置く 1 行。省くと出さない。 */
+    toolbar?: Snippet | undefined;
+    /** diff の代わりに右側へ出す中身。省くと diff を出す。 */
+    viewer?: Snippet | undefined;
   }
 
   const {
@@ -50,6 +57,8 @@
     size,
     scrollSlot,
     subjectKey,
+    toolbar,
+    viewer,
   }: Props = $props();
 
   /** 表示中のファイルの同一性。これが変わったときだけ先頭へ戻す。 */
@@ -92,15 +101,19 @@
   <SplitPane {size} />
 
   <div class="diff-side">
-    <div class="body" use:rememberScroll={{ slot: scrollSlot, key: scrollKey, ready: !diffLoading && diff !== null }}>
-      {#if diffLoading}
-        <p class="empty">読み込み中…</p>
-      {:else if diff === null}
-        <p class="empty">{selectedPath === null ? 'ファイルを選択すると差分を表示します。' : '差分はありません。'}</p>
-      {:else}
-        <DiffView {diff} />
-      {/if}
-    </div>
+    {@render toolbar?.()}{#if viewer !== undefined}
+      <div class="viewer">{@render viewer()}</div>
+    {:else}
+      <div class="body" use:rememberScroll={{ slot: scrollSlot, key: scrollKey, ready: !diffLoading && diff !== null }}>
+        {#if diffLoading}
+          <p class="empty">読み込み中…</p>
+        {:else if diff === null}
+          <p class="empty">{selectedPath === null ? 'ファイルを選択すると差分を表示します。' : '差分はありません。'}</p>
+        {:else}
+          <DiffView {diff} />
+        {/if}
+      </div>
+    {/if}
   </div>
 </div>
 
@@ -182,6 +195,16 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
+  }
+
+  /* 中の画面は自分でスクロールする。高さをここで決めて、はみ出させない */
+  .viewer {
+    flex: 1 1 auto;
+    display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
   }
 
   .body {

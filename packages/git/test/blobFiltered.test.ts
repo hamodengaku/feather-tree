@@ -60,6 +60,29 @@ describe('HEAD 版の実体取得（対応表 #49）', () => {
     expect(r?.kind === 'ok' ? text(r.bytes) : null).toBe('REAL content\n');
   });
 
+  it('コミットの版（決定 38）: 親とそのコミットを smudge を通して読み、親やパスが無ければ null', async () => {
+    await fx.run('config', 'filter.ftfake.clean', 'sed s/REAL/PTR/');
+    await fx.run('config', 'filter.ftfake.smudge', 'sed s/PTR/REAL/');
+    await fx.write('.gitattributes', '*.xlsx filter=ftfake\n');
+    await fx.write('book.xlsx', 'REAL 1\n');
+    await fx.run('add', '-A');
+    await fx.run('commit', '-m', 'first');
+    const first = (await fx.run('rev-parse', 'HEAD')).trim();
+    await fx.write('book.xlsx', 'REAL 2\n');
+    await fx.run('commit', '-am', 'second');
+    const second = (await fx.run('rev-parse', 'HEAD')).trim();
+
+    const read = async (oid: string, parent: boolean, path = 'book.xlsx'): Promise<string | null> => {
+      const r = await readBlobFiltered(fx.ctx, { oid, parent }, path, { maxBytes: MAX });
+      return r?.kind === 'ok' ? text(r.bytes) : null;
+    };
+    expect([await read(second, true), await read(second, false)]).toEqual(['REAL 1\n', 'REAL 2\n']);
+    expect([await read(first, true), await read(second, false, 'none.xlsx')]).toEqual([null, null]);
+    expect((await readBlobText(fx.ctx, { oid: second, parent: true }, 'book.xlsx'))?.text).toBe('PTR 1\n');
+    expect(await readBlobText(fx.ctx, { oid: first, parent: true }, 'book.xlsx')).toBeNull();
+    await expect(readBlobText(fx.ctx, { oid: '--output=x', parent: false }, 'book.xlsx')).rejects.toThrow(RangeError);
+  });
+
   it('smudge が失敗したら（git-lfs が無い等）HEAD に無いとは言わずに失敗させる', async () => {
     await fx.write('book.xlsx', 'data\n');
     await fx.run('add', '-A');

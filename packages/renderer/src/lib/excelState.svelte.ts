@@ -26,6 +26,7 @@ import type { BothOrder, ConflictSide, TargetIndex } from '@feathertree/domain';
 import { ConflictChoices, type RowSpan } from './conflictChoices.svelte.js';
 import { blocksInRanges, rulesFor, targetIndexOf, targetsInRanges, type CellRange } from './excelConflict.js';
 import { RangeSelection, type GridSize, type PointerKind } from './rangeSelection.svelte.js';
+import type { ExcelBase } from './excelText.js';
 import { nextChangedRow, pagesFor, ROW_PAGE } from './excelGrid.js';
 
 export interface ExcelSelection {
@@ -56,6 +57,8 @@ interface LoadViewOptions {
 }
 
 export class ExcelState {
+  /** 何と何を比べているか（HEAD ↔ 作業ツリーか、親コミット ↔ コミットか）。案内の文言が替わる。 */
+  readonly base: ExcelBase;
   readonly #port: ExcelPort;
   /** このタブのセッション id。タブが無ければ null（何も取りに行かない）。 */
   readonly #activeId: () => string | null;
@@ -65,7 +68,9 @@ export class ExcelState {
     port: ExcelPort,
     activeId: () => string | null,
     logError: (error: FtErrorDto, sessionId: string) => void,
+    base: ExcelBase = 'worktree',
   ) {
+    this.base = base;
     this.#port = port;
     this.#activeId = activeId;
     this.#logError = logError;

@@ -21,6 +21,7 @@ import { DocumentError, type DocumentClient } from '../document/client.js';
 import { DocumentHandle, DocumentHolder } from '../document/holder.js';
 import type { ExcelSideRef, SlotName } from '../document/methods.js';
 import type { OpenDocumentPort } from '../document/protocol.js';
+import { commitSides, type CommitFileSource } from './commitFile.js';
 import { carryKey, conflictToken, type ConflictIdentity } from './conflict/identity.js';
 import type { OverwriteCheck } from './conflict/overwrite.js';
 import type { ExcelConflictSide, ExcelResolveRequest } from './excelConflict.js';
@@ -47,14 +48,14 @@ export interface ExcelViewSource {
 /** 開いている比較 1 つ。未マージのときは old = 自分側、new = 相手側（決定 34）。 */
 export class ExcelHandle extends DocumentHandle {
   readonly path: string;
-  /** HEAD 側を読んだパス（リネームなら元のパス）。 */
+  /** 変更前（HEAD か親コミット）を読んだパス（リネームなら元のパス）。 */
   readonly headPath: string;
   readonly head: ExcelHead;
   /** 作った順の番号。トークンに使う。 */
   readonly gen: number;
 
   constructor(
-    at: { readonly path: string; readonly headPath: string; readonly worktreeRev: number; readonly gen: number },
+    at: { readonly path: string; readonly headPath: string; readonly worktreeRev: number | null; readonly gen: number },
     head: ExcelHead,
     client: DocumentClient | null,
   ) {
@@ -125,11 +126,17 @@ export class ExcelViews {
     return this.#holder.open(key, (own) => this.#build(path, own), signal);
   }
 
+  /** コミットの中のファイルを、親と比べる（決定 38）。中身は変わらないので、鍵に作業ツリーの世代を入れない。 */
+  openCommit(path: string, commit: CommitFileSource, signal?: AbortSignal): Promise<ExcelHandle> {
+    const key = JSON.stringify(['commit', commit.oid, commit.origPath, path]);
+    return this.#holder.open(key, (own) => this.#buildCommit(path, commit, own), signal);
+  }
+
   /** トークンが今の比較を指していればそれを返す。作り直されていれば null（呼び出し側は diff-stale）。 */
   byToken(token: string): ExcelHandle | null {
     const handle = this.#holder.current;
     // 世代が進んだら、作業ツリーも HEAD も変わっているかもしれない。古い比較の行番号で答えない
-    if (handle === null || handle.worktreeRev !== this.#source.worktreeRev || !handle.alive) return null;
+    if (handle === null || !handle.isCurrent(this.#source.worktreeRev) || !handle.alive) return null;
     return excelToken(handle) === token ? handle : null;
   }
 
@@ -168,6 +175,21 @@ export class ExcelViews {
       const empty = head.sheets.length === 0 && head.conflict === null;
       if (empty) void client.close();
       return new ExcelHandle({ path, headPath, worktreeRev, gen }, head, empty ? null : client);
+    });
+  }
+
+  async #buildCommit(path: string, commit: CommitFileSource, signal: AbortSignal): Promise<ExcelHandle> {
+    const sides = commitSides(commit, path);
+    const at = { path, headPath: sides.old.path, worktreeRev: null, gen: (this.#gen += 1) };
+    if (!isOpenableExcelPath(path)) return new ExcelHandle(at, unopenedHead('not-spreadsheet', true, true), null);
+    return this.#holder.withClient(signal, async (client) => {
+      const reader = new SideReader(this.#source, client, path, signal);
+      const oldRef = await reader.git('old', sides.old.revision, sides.old.path);
+      const newRef = await reader.git('new', sides.new.revision, sides.new.path);
+      const head = await client.call('excel.compare', { path, old: oldRef, new: newRef });
+      const empty = head.sheets.length === 0;
+      if (empty) void client.close();
+      return new ExcelHandle(at, head, empty ? null : client);
     });
   }
 }
@@ -216,7 +238,7 @@ class SideReader {
   }
 
   /**
-   * #49 で 1 つの版（HEAD か index の段）を読む。
+   * #49 で 1 つの版（HEAD・index の段・コミット）を読む。
    *
    * 中止と「git が無い」、作業スレッドの失敗だけは全体の失敗にする。それ以外（LFS の失敗・タイムアウト）は
    * その側の案内にして、もう片側は見せる（要件 E7「片側が駄目でも、もう片側は見せる」）。

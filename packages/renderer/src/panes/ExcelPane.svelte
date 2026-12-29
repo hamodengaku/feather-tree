@@ -2,7 +2,8 @@
   /*
    * Excel 差分モード（決定 33）の本体。上 = 値バー、中 = 旧版 ｜ 新版のグリッド、下 = シートタブ。
    *
-   * **比較は常に HEAD ↔ 作業ツリー**。ステージの口は持たない（読むだけのビューア）。
+   * 比べるのは HEAD ↔ 作業ツリー。コミットの「変更」タブから使うときだけ 親コミット ↔ コミット（決定 38。`ex.base`）。
+   * ステージの口は持たない（読むだけのビューア）。
    * ただし未マージのファイルは「自分側 ｜ 相手側」を並べ、上の帯から採用を書き戻せる（決定 34）。
    *
    * 新旧の幾何は同一なので、行の高さ・列の幅の累積和はここで 1 回だけ作って両方に渡す。
@@ -25,6 +26,7 @@
   import FileContextMenu from '../components/FileContextMenu.svelte';
   import { shell } from '../state/index.js';
   import { alignedRowsOf, effectiveColWidths, effectiveRowHeights, mirrorScroll, rowHeaderWidth } from '../lib/excelGrid.js';
+  import type { ExcelState } from '../lib/excelState.svelte.js';
   import { inRanges, rulesFor } from '../lib/excelConflict.js';
   import { buildConflictMenu, type ConflictMenuCommand } from '../lib/excelMenu.js';
   import {
@@ -38,13 +40,13 @@
   } from '../lib/excelText.js';
 
   /*
-   * いま見せているタブの Excel 差分の状態（state/excel.svelte.ts の `ExcelStore`）。タブごとにあるので、
+   * 見せる状態は利用側が渡す（Excel 差分モードなら `ExcelStore`、コミットなら `CommitViewer` の持ち物）。タブごとにあるので、
    * タブを替えれば別の状態を指す。
    *
    * 取りに行くのは状態層。モードに入った瞬間・タブを替えた瞬間に一覧と選んでいるファイルを取り、
    * 一覧でファイルを選んだときは `select` がそのまま取る。**他のモードでいる限り #49 は 1 度も走らない**。
    */
-  const ex = $derived(shell.repo.excel);
+  const { ex }: { ex: ExcelState } = $props();
 
   const view = $derived(ex.view);
   const layout = $derived(ex.layout);
@@ -66,13 +68,15 @@
     const state = side === 'old' ? view.old.state : view.new.state;
     const conflictNotice = conflict === null ? null : conflictSideNotice(side, state);
     if (conflictNotice !== null) return conflictNotice;
-    const bookNotice = sideNotice(side, state);
+    const bookNotice = sideNotice(side, state, ex.base);
     if (bookNotice !== null) return bookNotice;
     return sheet === null ? null : sheetNotice(side, sheet);
   }
   const oldNotice = $derived(noticeFor('old'));
   const newNotice = $derived(noticeFor('new'));
   const oldDetail = $derived(view?.old.state === 'lfs-failed' ? view.old.detail : null);
+  /** 作業ツリーの側では LFS を取り出さないので、出るのはコミットの版だけ。 */
+  const newDetail = $derived(ex.base === 'commit' && view?.new.state === 'lfs-failed' ? view.new.detail : null);
   const warnings = $derived(sheet === null ? [] : sheetWarnings(sheet));
 
   let oldViewport = $state<HTMLDivElement | null>(null);
@@ -303,7 +307,7 @@
   {:else if ex.error !== null && view === null}
     <p class="empty error">{ex.error.message}</p>
   {:else if view === null}
-    <p class="empty">読み込み中…（HEAD 側の取り出しに Git LFS のダウンロードが走ることがあります）</p>
+    <p class="empty">読み込み中…（{ex.base === 'commit' ? '' : 'HEAD 側の'}取り出しに Git LFS のダウンロードが走ることがあります）</p>
   {:else}
     <header class="head">
       <h2 title={view.path}>{view.path}</h2>
@@ -311,7 +315,8 @@
         {#if conflict !== null}
           自分側 ↔ 相手側・{conflictWorkbookSummary(view.sheets)}
         {:else}
-          HEAD ↔ 作業ツリー・{workbookSummary(view.sheets, view.old, view.new)}
+          <!-- コミットでは、何と何を比べているかを見せ方の切り替えの行に出している -->
+          {ex.base === 'commit' ? '' : 'HEAD ↔ 作業ツリー・'}{workbookSummary(view.sheets, view.old, view.new)}
         {/if}
         {#if view.headPath !== view.path}・元の名前 {view.headPath}{/if}
         {#if view.vbaChanged === true}・マクロが変更されています{/if}
@@ -334,7 +339,7 @@
     <div class="sides">
       {#snippet sideHead(which: 'old' | 'new')}
         <div class="side-label">
-          <span class="side-name">{sideLabel(which, conflict !== null)}</span>
+          <span class="side-name">{sideLabel(which, conflict !== null, ex.base)}</span>
           {#if conflict !== null}
             {@const absent = (which === 'old' ? view.old.state : view.new.state) === 'absent'}
             <!-- ファイル全体の採用（docs/07 7.0）。削除された側は採れない（削除は差分モードで行う） -->
@@ -344,7 +349,7 @@
               title={absent
                 ? 'この側ではファイルが削除されています（削除は差分モードで行ってください）'
                 : 'ファイル全体を' + (which === 'old' ? '自分側' : '相手側') + 'の内容にして作業ツリーへ書き込みます'}
-              onclick={() => void ex.resolveConflict({ kind: 'file', side: which === 'old' ? 'ours' : 'theirs' })}
+              onclick={() => void shell.repo.excel.resolveConflict({ kind: 'file', side: which === 'old' ? 'ours' : 'theirs' })}
             >
               {which === 'old' ? '自分側を採用' : '相手側を採用'}
             </button>
@@ -403,7 +408,10 @@
         <div class="divider" aria-hidden="true"></div>
         <div class="side">
           {#if newNotice !== null}
-            <div class="side-notice"><p>{newNotice}</p></div>
+            <div class="side-notice">
+              <p>{newNotice}</p>
+              {#if newDetail !== null}<pre class="detail">{newDetail}</pre>{/if}
+            </div>
           {:else}
             {@render grid('new')}
           {/if}

@@ -60,6 +60,8 @@ export const MODES: readonly ModeDefinition[] = [
     frame: 'stacked',
     lists: 'none',
     sync: (repo) => repo.log.sync(),
+    // Unity / Excel として見ていたもの（決定 38）。main の側もここで手放す
+    leave: (repo) => repo.log.release(),
   },
   {
     id: 'stash',

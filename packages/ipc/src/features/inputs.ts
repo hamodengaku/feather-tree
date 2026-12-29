@@ -21,6 +21,9 @@ export const filePath = string({ max: 4096 });
  */
 export const oid = refine(string({ max: 64 }), (value) => /^[0-9a-f]{4,64}$/i.test(value), 'コミット id の形ではありません');
 
+/** コミットの中のファイルを、親と比べて見るときの指定（決定 38）。`origPath` は名前を変えたファイルの元のパス。 */
+export const commitFile = object({ oid, origPath: nullable(repoPath) });
+
 /** ブランチ名・リモート名。一覧との照合と先頭 `-` の拒否は main が行う。 */
 export const refName = string({ max: 1024 });
 

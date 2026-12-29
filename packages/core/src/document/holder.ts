@@ -9,14 +9,17 @@ import type { OpenDocumentPort } from './protocol.js';
 
 /** 開いているファイル 1 つ。形式ごとの問い合わせは、これを継いで足す。 */
 export class DocumentHandle {
-  /** 読み始めたときの作業ツリーの世代（status を取り直しても、作業ツリーへ書いても進む）。これが進んだら作り直す。 */
-  readonly worktreeRev: number;
+  /**
+   * 読み始めたときの作業ツリーの世代（status を取り直しても、作業ツリーへ書いても進む）。これが進んだら作り直す。
+   * null はコミットの中身（決定 38）。変わらないので、世代が進んでも使い続ける。
+   */
+  readonly worktreeRev: number | null;
   /** 中身を持たない（対象外・展開できない）なら null。 */
   protected readonly client: DocumentClient | null;
   #writing = 0;
   #closed = false;
 
-  constructor(worktreeRev: number, client: DocumentClient | null) {
+  constructor(worktreeRev: number | null, client: DocumentClient | null) {
     this.worktreeRev = worktreeRev;
     this.client = client;
   }
@@ -24,6 +27,11 @@ export class DocumentHandle {
   /** まだ答えられるか。作業スレッドが落ちていれば偽（次に求められたら読み直す）。 */
   get alive(): boolean {
     return this.client?.alive ?? true;
+  }
+
+  /** その世代でも、まだ使えるか。 */
+  isCurrent(worktreeRev: number): boolean {
+    return this.worktreeRev === null || this.worktreeRev === worktreeRev;
   }
 
   /** 書き出しの間は、別のファイルを選ばれても作業スレッドを止めない（決定 36）。 */
@@ -92,7 +100,7 @@ export class DocumentHolder<H extends DocumentHandle> {
 
   /** 世代が進んで使えなくなったものを手放す（次に見るまで抱えたままにしない）。 */
   dropStale(): void {
-    if (this.#held !== null && this.#held.handle.worktreeRev !== this.#source.worktreeRev) this.#drop();
+    if (this.#held !== null && !this.#held.handle.isCurrent(this.#source.worktreeRev)) this.#drop();
   }
 
   /**
